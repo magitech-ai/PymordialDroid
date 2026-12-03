@@ -1,0 +1,52 @@
+site_name: PymordialDroid
+site_description: Android device fleet automation built on the Pymordial framework.
+site_url: https://magitech-ai.github.io/PymordialDroid/
+repo_url: https://github.com/magitech-ai/PymordialDroid
+repo_name: magitech-ai/PymordialDroid
+
+theme:
+  name: material
+  features:
+    - content.code.copy
+    - navigation.expand
+    - navigation.sections
+    - navigation.top
+    - toc.follow
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: purple
+      accent: indigo
+      toggle:
+        icon: material/brightness-7
+        name: Switch to dark mode
+
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: purple
+      accent: indigo
+      toggle:
+        icon: material/brightness-4
+        name: Switch to light mode
+
+plugins:
+  - search
+  - mkdocstrings:
+      handlers:
+        python:
+          paths: [src]
+
+nav:
+  - Home: index.md
+  - Getting Started: getting_started.md
+  - CLI Reference: cli.md
+  - Configuration: configuration.md
+  - Core Concepts: core_concepts.md
+  - API Reference:
+      - Controller: reference/controller.md
+      - Phone: reference/phone.md
+      - Fleet: reference/fleet.md
+      - Devices: reference/devices.md
+      - Streaming: reference/streaming.md
+      - App Model: reference/app.md
+      - Exceptions: reference/exceptions.md
