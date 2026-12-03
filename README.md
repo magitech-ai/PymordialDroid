@@ -20,7 +20,7 @@
 
 > High-performance real Android device fleet automation and display streaming using `scrcpy` and `adb`.
 
-Part of the Pymordial ecosystem, focused on Android device automation (physical phones, wireless ADB fleets, and future Android runtimes). Built directly on the core [Pymordial](https://github.com/IAmNo1Special/Pymordial) abstractions (`PymordialController`, `PymordialBridgeDevice`, `PymordialVisionDevice`, `PymordialApp`). For BlueStacks emulator automation, see [PymordialBlue](https://github.com/IAmNo1Special/PymordialBlue).
+Part of the Pymordial ecosystem, focused on Android device automation (physical phones, wireless ADB fleets, and future Android runtimes). Built directly on the core [Pymordial](https://github.com/magitech-ai/Pymordial) abstractions (`PymordialController`, `PymordialBridgeDevice`, `PymordialVisionDevice`, `PymordialApp`). For BlueStacks emulator automation, see [PymordialBlue](https://github.com/magitech-ai/PymordialBlue).
 
 ## Features
 
@@ -90,6 +90,8 @@ uv run python -m pymordialdroid
 ### 2. Python API Usage
 
 ```python
+import asyncio
+
 from pymordialdroid import AndroidApp, AndroidController
 
 # Define your target Android app
@@ -100,10 +102,13 @@ app = AndroidApp(
 
 # Initialize controller connected to an ADB device
 controller = AndroidController(ip="172.20.8.50", port=5555)
+controller.add_app(app)
 
-# Connect and manage app lifecycle
-controller.connect()
-controller.launch_app("Settings")
+# Launch the app and wait for its ready state
+controller.open_app("Settings", "com.android.settings", timeout=60, wait_time=2)
+
+if app.is_open():
+    controller.tap(500, 500)
 ```
 
 ### 3. Configuration (`~/.pymordialdroid/`)
