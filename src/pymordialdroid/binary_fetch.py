@@ -2,10 +2,11 @@
 
 Keeps adb and scrcpy out of git. On first use (or whenever
 ``resolve_system_config`` cannot find a binary), PymordialDroid downloads
-the current release into ``~/.pymordialdroid/bin/`` and verifies its
-checksum before use. Explicit overrides (``adb_path``/``scrcpy_path`` in
-config.json, or the matching constructor args) always take precedence and
-never trigger a download.
+the current release into ``~/.pymordialdroid/bin/<name>/`` (one directory
+per binary, so runtime DLLs and the scrcpy-server blob never collide
+across packages) and verifies its checksum before use. Explicit
+overrides (``adb_path``/``scrcpy_path`` in config.json, or the matching
+constructor args) always take precedence and never trigger a download.
 
 adb always tracks the latest platform-tools release: the version, archive
 URL, and checksum are resolved at download time from Google's repository
@@ -75,8 +76,10 @@ ADB_MANUAL_URL = "https://developer.android.com/tools/releases/platform-tools"
 # not retry on every launch.
 ADB_LATEST_CHECK_INTERVAL_S = 24 * 3600
 
-# In-process memo for the manifest lookup.
-_LATEST_ADB_MEMO: dict[str, Package] = {}
+# In-process memo for the manifest lookup: (resolved_at, package). Expires
+# after ADB_LATEST_CHECK_INTERVAL_S so a long-lived process re-resolves
+# instead of comparing against a stale snapshot forever.
+_LATEST_ADB_MEMO: dict[str, tuple[float, Package]] = {}
 
 # Manifest <host-os> values by sys.platform.
 _ADB_HOST_OS = {
@@ -221,7 +224,7 @@ def _is_current(name: str) -> bool:
     follow-up ``ensure_binary`` still sees the update and downloads it.
     """
     key = platform_key()
-    dest = BIN_DIR / exe_name(name)
+    dest = install_path(name)
     if not dest.exists():
         return False
     recorded = _recorded_versions().get(f"{key}:{name}")
@@ -262,10 +265,17 @@ def _adb_is_current(key: str, recorded: str) -> bool:
 
 
 def _stamp(key: str, suffix: str, value: float) -> None:
-    """Record one timestamp field in versions.json."""
+    """Record one timestamp field in versions.json.
+
+    Best-effort: a read-only data dir must not turn a harmless bookkeeping
+    write into a startup failure; the next successful install re-stamps.
+    """
     recorded = _recorded_versions()
     recorded[f"{key}:{suffix}"] = value
-    VERSIONS_FILE.write_text(json.dumps(recorded, indent=2))
+    try:
+        VERSIONS_FILE.write_text(json.dumps(recorded, indent=2))
+    except OSError as exc:
+        log.warning("Could not update %s: %s", VERSIONS_FILE, exc)
 
 
 def _recorded_versions() -> dict:
@@ -300,7 +310,9 @@ def _latest_adb_package() -> Package:
     cannot be fetched or parsed, or yields no usable archive.
     """
     if "pkg" in _LATEST_ADB_MEMO:
-        return _LATEST_ADB_MEMO["pkg"]
+        resolved_at, pkg = _LATEST_ADB_MEMO["pkg"]
+        if time.time() - resolved_at < ADB_LATEST_CHECK_INTERVAL_S:
+            return pkg  # memo hit: one fetch per is_current → ensure sequence
     host_os = _ADB_HOST_OS[_host_platform()]
     try:
         with urllib.request.urlopen(ADB_MANIFEST_URL, timeout=30) as resp:
@@ -353,7 +365,7 @@ def _latest_adb_package() -> Package:
                 kind="zip",
                 size=size,
             )
-            _LATEST_ADB_MEMO["pkg"] = resolved
+            _LATEST_ADB_MEMO["pkg"] = (time.time(), resolved)
             return resolved
     raise ManifestError(
         f"No platform-tools archive for host OS {host_os!r} in {ADB_MANIFEST_URL}"
@@ -421,7 +433,7 @@ def _find_exe(root: Path, exe: str) -> Path | None:
 
 def _download_and_install(name: str, pkg: Package, dest: Path) -> None:
     exe = exe_name(name)
-    BIN_DIR.mkdir(parents=True, exist_ok=True)
+    dest.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="pymordialdroid-dl-") as tmp:
         tmpdir = Path(tmp)
         archive = tmpdir / f"{name}.{pkg.kind}"
@@ -454,10 +466,17 @@ def _download_and_install(name: str, pkg: Package, dest: Path) -> None:
         shutil.copy2(found, dest)
         # Windows archives ship runtime DLLs (AdbWinApi.dll for adb.exe,
         # SDL/ffmpeg DLLs for scrcpy.exe) next to the executable; without
-        # them the copied exe cannot load. Copy every sibling DLL.
+        # them the copied exe cannot load. Copy every sibling DLL into
+        # this binary's own directory so packages cannot overwrite each
+        # other's runtimes.
         for sibling in found.parent.iterdir():
             if sibling.suffix.lower() == ".dll":
                 shutil.copy2(sibling, dest.parent / sibling.name)
+        # scrcpy archives ship the scrcpy-server blob; live_stream looks
+        # for it next to the binary.
+        server_blob = found.parent / "scrcpy-server"
+        if server_blob.is_file():
+            shutil.copy2(server_blob, dest.parent / server_blob.name)
         if sys.platform != "win32":
             dest.chmod(dest.stat().st_mode | 0o111)
     _record(name, pkg.version)
@@ -468,6 +487,11 @@ def is_binary_current(name: str) -> bool:
     return _is_current(name)
 
 
+def install_path(name: str) -> Path:
+    """Where binary ``name`` is installed: its own directory under BIN_DIR."""
+    return BIN_DIR / name / exe_name(name)
+
+
 def ensure_binary(name: str) -> Path:
     """Return a usable path for ``name`` (``"adb"`` or ``"scrcpy"``).
 
@@ -475,14 +499,14 @@ def ensure_binary(name: str) -> Path:
     repository manifest; scrcpy resolves to the pinned release. A cached
     download is used when it matches the wanted version (adb re-verifies
     against the manifest at most once per ``ADB_LATEST_CHECK_INTERVAL_S``
-    and is kept in use while offline). Downloads + verify on first run.
-    Raises BinaryDownloadError (with manual-install instructions) when a
-    download fails and no cached binary exists.
+    and is kept in use while the manifest is unreachable). Downloads +
+    verify on first run. Raises BinaryDownloadError (with manual-install
+    instructions) when a download fails and no cached binary exists.
     """
     if name not in ("adb", "scrcpy"):
         raise ValueError(f"Unknown binary: {name!r}")
     key = platform_key()  # raises UnsupportedPlatformError early
-    dest = BIN_DIR / exe_name(name)
+    dest = install_path(name)
     if dest.exists() and _is_current(name):
         return dest
     if name == "adb":
@@ -490,6 +514,12 @@ def ensure_binary(name: str) -> Path:
             pkg = _latest_adb_package()
         except ManifestError as exc:
             if dest.exists():
+                log.warning(
+                    "adb update check failed; keeping cached binary at %s: %s",
+                    dest,
+                    exc,
+                )
+                _stamp(key, "adb:manifest_failed_at", time.time())
                 return dest  # stale but usable; manifest unreachable
             raise BinaryDownloadError(name, ADB_MANUAL_URL, dest, exc) from exc
     else:

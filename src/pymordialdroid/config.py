@@ -124,7 +124,7 @@ def _bundled_or_downloaded(exe: str, name: str, bundle_dir: Path | None = None) 
     )
 
     try:
-        cached = BIN_DIR / exe
+        cached = BIN_DIR / name / exe
         if cached.exists() and is_binary_current(name):
             return cached
         return ensure_binary(name)
