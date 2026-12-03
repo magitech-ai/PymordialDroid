@@ -29,22 +29,30 @@ class FakeAndroidController(AndroidController):
         print(f"    tap {coords} x{times}")
         return True
 
-    def click_element(self, element, times=1, screenshot_img_bytes=None, max_tries=1) -> bool:
+    def click_element(
+        self, element, times=1, screenshot_img_bytes=None, max_tries=1
+    ) -> bool:
         coords = self.find_element(element)
         return coords is not None and self.click_coord(coords, times)
 
     def click_elements(self, elements, screenshot_img_bytes=None, max_tries=1) -> bool:
         return all(self.click_element(e, max_tries=max_tries) for e in elements)
 
-    def find_element(self, element, pymordial_screenshot=None, max_tries=1) -> tuple[int, int] | None:
+    def find_element(
+        self, element, pymordial_screenshot=None, max_tries=1
+    ) -> tuple[int, int] | None:
         if element.position is not None:
             return (int(element.position[0]), int(element.position[1]))
         return (0, 0)
 
-    def is_element_visible(self, element, pymordial_screenshot=None, max_tries=None) -> bool:
+    def is_element_visible(
+        self, element, pymordial_screenshot=None, max_tries=None
+    ) -> bool:
         return True
 
-    def open_app(self, app_name: str, package_name: str, timeout: int, wait_time: int) -> bool:
+    def open_app(
+        self, app_name: str, package_name: str, timeout: int, wait_time: int
+    ) -> bool:
         print(f"    launch {package_name!r} (timeout={timeout}s, wait={wait_time}s)")
         return True
 
@@ -55,7 +63,9 @@ class FakeAndroidController(AndroidController):
     def read_text(self, image_path, case_sensitive=False, strategy=None) -> list[str]:
         return ["SETTINGS", "DISPLAY", "ABOUT PHONE"]
 
-    def check_text(self, text_to_find: str, image_path, case_sensitive=False, strategy=None) -> bool:
+    def check_text(
+        self, text_to_find: str, image_path, case_sensitive=False, strategy=None
+    ) -> bool:
         return text_to_find.lower() in " ".join(self.read_text(image_path)).lower()
 
     def _resolve_plugin(self, name, default_factory, configure_found_plugin=None):
@@ -66,13 +76,17 @@ def main() -> None:
     # 1. Model the app: a screen, an element, and the ready marker.
     display_screen = PymordialScreen(name="display")
     display_screen.add_element(
-        PymordialImage(label="about_phone", filepath="assets/about_phone.png", confidence=0.85)
+        PymordialImage(
+            label="about_phone", filepath="assets/about_phone.png", confidence=0.85
+        )
     )
 
     settings = AndroidApp(
         app_name="Settings",
         package_name="com.android.settings",
-        ready_element=PymordialImage(label="settings_header", filepath="assets/header.png", confidence=0.9),
+        ready_element=PymordialImage(
+            label="settings_header", filepath="assets/header.png", confidence=0.9
+        ),
     )
     settings.add_screen(display_screen)
 
