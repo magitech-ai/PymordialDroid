@@ -605,11 +605,15 @@ def _migrate_siblings(
     injection that depends on it — is deterministic.
 
     Intended adoption behavior: because the completion sweep runs whenever
-    the exe is installed (see ``_migrate_legacy_layout``), any stray
-    ``*.dll`` (or, for scrcpy, ``scrcpy-server``) parked at bin/ root is
-    adopted into ``bin/<name>/`` on the next call. Harmless in the normal
-    layout; only surprising if something else legitimately keeps matching
-    files there.
+    the exe is installed (see ``_migrate_legacy_layout``), matching
+    siblings parked at bin/ root are adopted into ``bin/<name>/`` on the
+    next call. The match sets are narrow, not "any file": for adb only the
+    runtime pair (``AdbWinApi.dll``, ``AdbWinUsbApi.dll``); for scrcpy any
+    ``*.dll`` plus ``scrcpy-server`` — except the ADB runtime pair while a
+    legacy adb exe (``adb.exe``/``adb``) still occupies bin/ root, which
+    keeps an unmigrated adb loadable (e.g. when ``adb_path`` is overridden).
+    Harmless in the normal layout; only surprising if something else
+    legitimately keeps matching files there.
     """
     for sibling in sorted(BIN_DIR.iterdir()):
         if not sibling.is_file():

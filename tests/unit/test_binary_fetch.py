@@ -1313,8 +1313,15 @@ def test_cache_confirmation_records_confirmed_version(bin_dir):
     assert versions[f"{key}:adb"] == "37.0.3"  # confirmed version recorded
     assert versions[f"{key}:adb:checked_at"] > stale_at
     assert not binary_fetch._sidecar_path("adb").exists()  # records reconciled
-    # And the reconciled record still serves the cache without a download.
-    with patch.object(
-        binary_fetch, "_latest_adb_package", side_effect=AssertionError("no fetch")
+    # And the reconciled record still serves the cache without a download
+    # even in the NEXT freshness window: the manifest is re-checked, the
+    # confirmed version matches, and no download fires.
+    future = time.time() + binary_fetch.ADB_LATEST_CHECK_INTERVAL_S + 60
+    with (
+        patch.object(binary_fetch.time, "time", lambda: future),
+        patch.object(binary_fetch, "_latest_adb_package", lambda: pkg),
+        patch.object(
+            binary_fetch, "_download", side_effect=AssertionError("no download")
+        ),
     ):
         assert binary_fetch.is_binary_current("adb") is True
