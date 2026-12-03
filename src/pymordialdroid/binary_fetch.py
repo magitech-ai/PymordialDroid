@@ -227,7 +227,7 @@ def _is_current(name: str) -> bool:
     dest = install_path(name)
     if not dest.is_file():
         return False
-    recorded = _recorded_versions().get(f"{key}:{name}")
+    recorded = _recorded_version(key, name)
     if not recorded:
         return False
     if name == "adb":
@@ -243,12 +243,15 @@ def _adb_is_current(key: str, recorded: str) -> bool:
     confirmed (``checked_at``) or the manifest is unreachable
     (``manifest_failed_at``) — never while an update is pending, which is
     what keeps the ``is_binary_current`` → ``ensure_binary`` sequence in
-    ``config.py`` honest.
+    ``config.py`` honest. The install-time sidecar timestamp counts as a
+    last check when versions.json is unwritable.
     """
     versions = _recorded_versions()
+    sidecar_checked_at = _read_sidecar("adb").get("checked_at", 0)
     last_check = max(
         versions.get(f"{key}:adb:checked_at", 0),
         versions.get(f"{key}:adb:manifest_failed_at", 0),
+        sidecar_checked_at if isinstance(sidecar_checked_at, (int, float)) else 0,
     )
     if time.time() - last_check < ADB_LATEST_CHECK_INTERVAL_S:
         return True
@@ -289,21 +292,63 @@ def _recorded_versions() -> dict:
     return recorded if isinstance(recorded, dict) else {}
 
 
+def _sidecar_path(name: str) -> Path:
+    """Per-binary version marker, written when versions.json is unwritable."""
+    return install_path(name).parent / ".installed"
+
+
+def _read_sidecar(name: str) -> dict:
+    """The ``.installed`` sidecar contents (empty when absent or corrupt)."""
+    sidecar = _sidecar_path(name)
+    if not sidecar.is_file():
+        return {}
+    try:
+        recorded = json.loads(sidecar.read_text())
+    except (OSError, ValueError):
+        return {}
+    return recorded if isinstance(recorded, dict) else {}
+
+
+def _recorded_version(key: str, name: str) -> str | None:
+    """The installed version: versions.json first, then the sidecar marker.
+
+    The sidecar keeps a read-only ``versions.json`` from causing a
+    re-download on every launch: the install is still discoverable even
+    when the shared bookkeeping file cannot be written.
+    """
+    recorded = _recorded_versions().get(f"{key}:{name}")
+    if recorded:
+        return recorded
+    return _read_sidecar(name).get("version")
+
+
 def _record(name: str, version: str) -> None:
     """Record the installed version (and, for adb, the check time).
 
-    Best-effort like ``_stamp``: the binary on disk is usable even if the
-    bookkeeping write fails; an unrecorded install is simply re-checked
-    (and possibly re-downloaded) on the next run.
+    Best-effort: the binary on disk is usable even if the bookkeeping
+    write fails; an unrecorded install is simply re-checked (and possibly
+    re-downloaded) on the next run. When versions.json is unwritable the
+    version is recorded to a per-binary ``.installed`` sidecar instead, so
+    a read-only shared file does not cause a re-download on every launch.
     """
     recorded = _recorded_versions()
+    checked_at = time.time()
     recorded[f"{platform_key()}:{name}"] = version
     if name == "adb":
-        recorded[f"{platform_key()}:adb:checked_at"] = time.time()
+        recorded[f"{platform_key()}:adb:checked_at"] = checked_at
     try:
         VERSIONS_FILE.write_text(json.dumps(recorded, indent=2))
     except OSError as exc:
         log.warning("Could not update %s: %s", VERSIONS_FILE, exc)
+        try:
+            _sidecar_path(name).parent.mkdir(parents=True, exist_ok=True)
+            _sidecar_path(name).write_text(
+                json.dumps({"version": version, "checked_at": checked_at}, indent=2)
+            )
+        except OSError as sidecar_exc:
+            log.warning(
+                "Could not write %s either: %s", _sidecar_path(name), sidecar_exc
+            )
 
 
 def _latest_adb_package() -> Package:
@@ -524,21 +569,54 @@ def _migrate_legacy_layout(name: str, dest: Path) -> None:
     re-downloaded and orphaned the cache (Windows). Migration keeps the
     cached binary — and its Windows runtime DLLs / scrcpy-server blob —
     working across the upgrade, offline included.
+
+    A failed migration is rolled back best-effort: every completed move is
+    undone (siblings back to ``bin/``, exe back to the legacy path, or to
+    its new home when the POSIX collision turned that path into the install
+    directory), and a stranded ``bin/.<name>.legacy`` staging file from a
+    previous failed run is recovered on the next call. Residual known
+    limit: on a POSIX collision the exe may land at its new home while
+    rolled-back siblings sit at ``bin/`` until a later migration completes.
     """
+    staging = BIN_DIR / f".{name}.legacy"
+    if staging.is_file() and not dest.is_file():
+        # Recover a staging file stranded by an earlier failed migration:
+        # finish moving the exe to its new home.
+        try:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            staging.replace(dest)
+        except OSError as exc:
+            log.warning("Could not recover stranded %s: %s", staging, exc)
+
     legacy_exe = BIN_DIR / exe_name(name)
     if not legacy_exe.is_file():
         return
-    staging = BIN_DIR / f".{name}.legacy"
+
+    moved: list[tuple[Path, Path]] = []
+
+    def _undo() -> None:
+        """Roll back every completed move, newest first."""
+        for src, target in reversed(moved):
+            try:
+                target.replace(src)
+            except OSError as undo_exc:
+                log.warning(
+                    "Could not undo migration move %s -> %s: %s", target, src, undo_exc
+                )
+
     try:
         legacy_exe.replace(staging)
         dest.parent.mkdir(parents=True, exist_ok=True)
         staging.replace(dest)
+        moved.append((staging, dest))  # undo: exe back to staging for restore
         for sibling in BIN_DIR.iterdir():
             if not sibling.is_file():
                 continue
             lower = sibling.name.lower()
             if name == "adb" and lower in _ADB_RUNTIME_DLLS:
-                sibling.replace(dest.parent / sibling.name)
+                target = dest.parent / sibling.name
+                sibling.replace(target)
+                moved.append((sibling, target))
             elif name == "scrcpy" and (
                 lower.endswith(".dll") or lower == "scrcpy-server"
             ):
@@ -550,11 +628,14 @@ def _migrate_legacy_layout(name: str, dest: Path) -> None:
                     or (BIN_DIR / exe_name("adb")).is_file()
                 ):
                     continue
-                sibling.replace(dest.parent / sibling.name)
+                target = dest.parent / sibling.name
+                sibling.replace(target)
+                moved.append((sibling, target))
     except OSError as exc:
-        # Undo the partial migration: put the legacy exe back. On POSIX the
-        # original path (bin/<name>) may now be the install directory, so
-        # fall back to placing it at its new home (bin/<name>/<exe>).
+        _undo()
+        # Restore the legacy exe: back to its old path, or — when the POSIX
+        # collision turned that path into the install directory — to its
+        # new home.
         if staging.is_file():
             restored = False
             for restore_target in (legacy_exe, dest):
