@@ -3,7 +3,12 @@
 All network access is mocked; the suite never touches the network.
 """
 
+import io
+import json
+import sys
+import time
 import urllib.error
+import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
@@ -13,9 +18,11 @@ from pymordialdroid import binary_fetch
 from pymordialdroid.binary_fetch import (
     BinaryDownloadError,
     ChecksumError,
+    ManifestError,
     Package,
     UnsupportedPlatformError,
     _download_and_install,
+    _latest_adb_package,
     ensure_binary,
     exe_name,
 )
@@ -32,8 +39,6 @@ def bin_dir(tmp_path, monkeypatch):
 
 
 def test_exe_name_matches_platform():
-    import sys
-
     expected = "adb.exe" if sys.platform == "win32" else "adb"
     assert exe_name("adb") == expected
 
@@ -71,7 +76,8 @@ def test_checksum_mismatch_raises(bin_dir):
     pkg = Package(
         version="0.0-test",
         url="https://example.com/fake.zip",
-        sha256="0" * 64,
+        checksum="0" * 64,
+        digest_type="sha256",
         kind="zip",
     )
     dest = bin_dir / exe_name("scrcpy")
@@ -93,6 +99,234 @@ def test_offline_error_carries_manual_instructions(bin_dir):
     assert "Manual install" in message
     assert "github.com/Genymobile" in message
     assert "~/.pymordialdroid/config.json" in message
+
+
+# --- adb tracks the latest platform-tools release --------------------------
+
+# Minimal excerpt of Google's repository manifest with the tags
+# ``_latest_adb_package`` relies on (all child tags are unprefixed because
+# the manifest binds every namespace to a prefix).
+MANIFEST_XML = b"""<?xml version='1.0' encoding='utf-8'?>
+<sdk:sdk-repository
+    xmlns:sdk="http://schemas.android.com/sdk/android/repo/repository2/03"
+    xmlns:common="http://schemas.android.com/repository/android/common/02">
+  <remotePackage path="platform-tools">
+    <revision><major>37</major><minor>0</minor><micro>3</micro></revision>
+    <archives>
+      <archive>
+        <complete>
+          <size>9571024</size>
+          <checksum type="sha1">e1579b288a7ae4e9bc28dedec6a154d78b3c04ed</checksum>
+          <url>platform-tools_r37.0.3-linux.zip</url>
+        </complete>
+        <host-os>linux</host-os>
+      </archive>
+      <archive>
+        <complete>
+          <size>16597626</size>
+          <checksum type="sha1">d48920e2650321710b4d15d3acd9e277d59cd55b</checksum>
+          <url>platform-tools_r37.0.3-darwin.zip</url>
+        </complete>
+        <host-os>macosx</host-os>
+      </archive>
+    </archives>
+  </remotePackage>
+</sdk:sdk-repository>
+"""
+
+
+class _FakeResponse(io.BytesIO):
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+
+def test_latest_adb_package_parses_manifest(monkeypatch):
+    monkeypatch.setattr(binary_fetch, "_host_platform", lambda: "linux")
+    monkeypatch.setattr(
+        binary_fetch.urllib.request,
+        "urlopen",
+        lambda url, timeout: _FakeResponse(MANIFEST_XML),
+    )
+    pkg = _latest_adb_package()
+    assert pkg.version == "37.0.3"
+    assert (
+        pkg.url == binary_fetch.ADB_DOWNLOAD_BASE + "platform-tools_r37.0.3-linux.zip"
+    )
+    assert pkg.checksum == "e1579b288a7ae4e9bc28dedec6a154d78b3c04ed"
+    assert pkg.digest_type == "sha1"
+    assert pkg.kind == "zip"
+
+
+def test_latest_adb_package_selects_host_archive(monkeypatch):
+    monkeypatch.setattr(binary_fetch, "_host_platform", lambda: "darwin")
+    monkeypatch.setattr(
+        binary_fetch.urllib.request,
+        "urlopen",
+        lambda url, timeout: _FakeResponse(MANIFEST_XML),
+    )
+    assert _latest_adb_package().url.endswith("platform-tools_r37.0.3-darwin.zip")
+
+
+def test_latest_adb_package_manifest_unreachable(monkeypatch):
+    def boom(url, timeout):
+        raise urllib.error.URLError("no route to host")
+
+    monkeypatch.setattr(binary_fetch.urllib.request, "urlopen", boom)
+    with pytest.raises(ManifestError):
+        _latest_adb_package()
+
+
+def _fake_adb_zip_bytes() -> bytes:
+    """A zip archive whose only files are fake ``adb`` executables.
+
+    Both the POSIX and Windows names ship inside platform-tools archives,
+    so the test works on every host.
+    """
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as zf:
+        zf.writestr("platform-tools/adb", "#!/bin/sh\nexit 0\n")
+        zf.writestr("platform-tools/adb.exe", "#!fake\n")
+    return buffer.getvalue()
+
+
+def _adb_package(version: str = "37.0.3") -> Package:
+    return Package(
+        version=version,
+        url="https://dl.google.com/android/repository/fake.zip",
+        checksum="",  # filled per test
+        digest_type="sha256",
+        kind="zip",
+    )
+
+
+def test_ensure_binary_adb_downloads_latest(bin_dir, monkeypatch):
+    import hashlib
+
+    payload = _fake_adb_zip_bytes()
+    pkg = _adb_package()
+    pkg = Package(
+        version=pkg.version,
+        url=pkg.url,
+        checksum=hashlib.sha256(payload).hexdigest(),
+        digest_type="sha256",
+        kind="zip",
+    )
+    monkeypatch.setattr(binary_fetch, "_latest_adb_package", lambda: pkg)
+    monkeypatch.setattr(
+        binary_fetch, "_download", lambda url, dest, desc: dest.write_bytes(payload)
+    )
+    exe = bin_dir / exe_name("adb")
+    assert ensure_binary("adb") == exe
+    recorded = json.loads((bin_dir / "versions.json").read_text())
+    key = binary_fetch.platform_key()
+    assert recorded[f"{key}:adb"] == "37.0.3"
+    assert recorded[f"{key}:adb:checked_at"] > 0
+    assert binary_fetch.is_binary_current("adb")
+
+
+def test_ensure_binary_adb_keeps_cache_within_check_window(bin_dir, monkeypatch):
+    exe = bin_dir / exe_name("adb")
+    exe.parent.mkdir(parents=True, exist_ok=True)
+    exe.touch()
+    key = binary_fetch.platform_key()
+    recorded = {
+        f"{key}:adb": "37.0.3",
+        f"{key}:adb:checked_at": time.time(),
+    }
+    bin_dir.joinpath("versions.json").write_text(json.dumps(recorded))
+    with (
+        patch.object(
+            binary_fetch, "_latest_adb_package", side_effect=AssertionError("no fetch")
+        ) as fetch,
+        patch.object(binary_fetch, "_download_and_install") as dl,
+    ):
+        assert ensure_binary("adb") == exe
+        fetch.assert_not_called()
+        dl.assert_not_called()
+
+
+def test_ensure_binary_adb_uses_cache_when_offline(bin_dir, monkeypatch):
+    exe = bin_dir / exe_name("adb")
+    exe.parent.mkdir(parents=True, exist_ok=True)
+    exe.touch()
+    key = binary_fetch.platform_key()
+    recorded = {
+        f"{key}:adb": "37.0.0",
+        f"{key}:adb:checked_at": time.time()
+        - binary_fetch.ADB_LATEST_CHECK_INTERVAL_S * 2,
+    }
+    bin_dir.joinpath("versions.json").write_text(json.dumps(recorded))
+    with (
+        patch.object(
+            binary_fetch, "_latest_adb_package", side_effect=ManifestError("offline")
+        ),
+        patch.object(binary_fetch, "_download_and_install") as dl,
+    ):
+        assert ensure_binary("adb") == exe
+        dl.assert_not_called()
+
+
+def test_ensure_binary_adb_offline_without_cache_raises(bin_dir, monkeypatch):
+    with (
+        patch.object(
+            binary_fetch, "_latest_adb_package", side_effect=ManifestError("offline")
+        ),
+        pytest.raises(BinaryDownloadError) as excinfo,
+    ):
+        ensure_binary("adb")
+    message = str(excinfo.value)
+    assert "Manual install" in message
+    assert "repository2-3.xml" in message
+
+
+def test_ensure_binary_adb_updates_when_latest_changes(bin_dir, monkeypatch):
+    """A cached older adb is replaced when the manifest has a newer one."""
+    import hashlib
+
+    payload = _fake_adb_zip_bytes()
+    exe = bin_dir / exe_name("adb")
+    exe.parent.mkdir(parents=True, exist_ok=True)
+    exe.write_bytes(b"old binary")
+    key = binary_fetch.platform_key()
+    recorded = {
+        f"{key}:adb": "37.0.0",
+        f"{key}:adb:checked_at": time.time()
+        - binary_fetch.ADB_LATEST_CHECK_INTERVAL_S * 2,
+    }
+    bin_dir.joinpath("versions.json").write_text(json.dumps(recorded))
+    pkg = Package(
+        version="37.0.3",
+        url="https://dl.google.com/android/repository/fake.zip",
+        checksum=hashlib.sha256(payload).hexdigest(),
+        digest_type="sha256",
+        kind="zip",
+    )
+    monkeypatch.setattr(binary_fetch, "_latest_adb_package", lambda: pkg)
+    monkeypatch.setattr(
+        binary_fetch, "_download", lambda url, dest, desc: dest.write_bytes(payload)
+    )
+    assert ensure_binary("adb") == exe
+    recorded = json.loads((bin_dir / "versions.json").read_text())
+    assert recorded[f"{binary_fetch.platform_key()}:adb"] == "37.0.3"
+
+
+def test_adb_sha1_mismatch_raises(bin_dir):
+    pkg = Package(
+        version="37.0.3",
+        url="https://dl.google.com/android/repository/fake.zip",
+        checksum="0" * 40,
+        digest_type="sha1",
+        kind="zip",
+    )
+    dest = bin_dir / exe_name("adb")
+    with patch.object(binary_fetch, "_download", side_effect=_write_garbage_download):
+        with pytest.raises(ChecksumError) as excinfo:
+            _download_and_install("adb", pkg, dest)
+    assert "SHA-1 mismatch" in str(excinfo.value)
+    assert not dest.exists()
 
 
 def test_config_override_skips_download(tmp_path):

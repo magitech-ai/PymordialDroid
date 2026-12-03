@@ -2,11 +2,19 @@
 
 Keeps adb and scrcpy out of git. On first use (or whenever
 ``resolve_system_config`` cannot find a binary), PymordialDroid downloads
-pinned releases for the current platform into ``~/.pymordialdroid/bin/``
-and verifies them with SHA-256 before use. Cache is per version, so a
-pin bump is the only thing that triggers a re-download. Explicit
-overrides (``adb_path``/``scrcpy_path`` in config.json, or the matching
-constructor args) always take precedence and never trigger a download.
+the current release into ``~/.pymordialdroid/bin/`` and verifies its
+checksum before use. Explicit overrides (``adb_path``/``scrcpy_path`` in
+config.json, or the matching constructor args) always take precedence and
+never trigger a download.
+
+adb always tracks the latest platform-tools release: the version, archive
+URL, and checksum are resolved at download time from Google's repository
+manifest (``repository2-3.xml``), so a new platform-tools release is picked
+up automatically without a code change. A cached adb is re-verified against
+the manifest at most once per ``ADB_LATEST_CHECK_INTERVAL_S`` and is kept
+in use (stale but functional) while offline. scrcpy stays pinned: bump
+``SCRCPY_VERSION`` (and the SHA-256 values) to trigger a re-download for
+every user.
 
 License caveat: scrcpy is GPLv2. This module *downloads* the binary at
 runtime instead of bundling it; the distribution itself carries no
@@ -26,8 +34,10 @@ import shutil
 import sys
 import tarfile
 import tempfile
+import time
 import urllib.error
 import urllib.request
+import xml.etree.ElementTree as ET
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -40,7 +50,23 @@ BIN_DIR = DATA_DIR / "bin"
 VERSIONS_FILE = BIN_DIR / "versions.json"
 
 SCRCPY_VERSION = "4.1"
-PLATFORM_TOOLS_VERSION = "36.0.0"
+
+# adb tracks the latest platform-tools release. Google publishes the
+# current revision with per-host archive URLs and sha1 checksums in the
+# repository manifest; the download base serves the archives next to it.
+ADB_MANIFEST_URL = "https://dl.google.com/android/repository/repository2-3.xml"
+ADB_DOWNLOAD_BASE = "https://dl.google.com/android/repository/"
+
+# How often a cached adb is re-verified against the manifest. Within this
+# window the cached binary is trusted without a network round trip.
+ADB_LATEST_CHECK_INTERVAL_S = 24 * 3600
+
+# Manifest <host-os> values by sys.platform.
+_ADB_HOST_OS = {
+    "win32": "windows",
+    "darwin": "macosx",
+    "linux": "linux",
+}
 
 
 @dataclass(frozen=True)
@@ -49,27 +75,22 @@ class Package:
 
     version: str
     url: str
-    sha256: str
+    checksum: str
+    digest_type: str  # "sha256" or "sha1"
     kind: str  # "zip" or "tar.gz"
 
 
-# Pinned per-platform packages. SHA-256 values verified against
-# https://github.com/Genymobile/scrcpy/releases/download/v4.1/SHA256SUMS.txt
-# (scrcpy) and locally hashed downloads of the platform-tools archives.
+# Pinned per-platform scrcpy packages. SHA-256 values verified against
+# https://github.com/Genymobile/scrcpy/releases/download/v4.1/SHA256SUMS.txt.
 # Bump a version here to trigger a re-download for every user.
 _PACKAGES: dict[str, dict[str, Package]] = {
     "win32": {
         # The scrcpy win64 zip ships adb.exe, AdbWinApi.dll and scrcpy.exe.
-        "adb": Package(
-            version=SCRCPY_VERSION,
-            url="https://github.com/Genymobile/scrcpy/releases/download/v4.1/scrcpy-win64-v4.1.zip",
-            sha256="5b12172b3264b2889f4583ee64752ce832e29bc8b1089dca81093459697165db",
-            kind="zip",
-        ),
         "scrcpy": Package(
             version=SCRCPY_VERSION,
             url="https://github.com/Genymobile/scrcpy/releases/download/v4.1/scrcpy-win64-v4.1.zip",
-            sha256="5b12172b3264b2889f4583ee64752ce832e29bc8b1089dca81093459697165db",
+            checksum="5b12172b3264b2889f4583ee64752ce832e29bc8b1089dca81093459697165db",
+            digest_type="sha256",
             kind="zip",
         ),
     },
@@ -77,42 +98,27 @@ _PACKAGES: dict[str, dict[str, Package]] = {
         "scrcpy": Package(
             version=SCRCPY_VERSION,
             url="https://github.com/Genymobile/scrcpy/releases/download/v4.1/scrcpy-macos-aarch64-v4.1.tar.gz",
-            sha256="20fd47c9014dd5e0fa77091f3cb7adbda8445a360c4584aeaa0150b5b3988ff3",
+            checksum="20fd47c9014dd5e0fa77091f3cb7adbda8445a360c4584aeaa0150b5b3988ff3",
+            digest_type="sha256",
             kind="tar.gz",
-        ),
-        "adb": Package(
-            version=PLATFORM_TOOLS_VERSION,
-            url="https://dl.google.com/android/repository/platform-tools_r36.0.0-darwin.zip",
-            sha256="d3e9fa1df3345cf728586908426615a60863d2632f73f1ce14f0f1349ef000fd",
-            kind="zip",
         ),
     },
     "darwin-x86_64": {
         "scrcpy": Package(
             version=SCRCPY_VERSION,
             url="https://github.com/Genymobile/scrcpy/releases/download/v4.1/scrcpy-macos-x86_64-v4.1.tar.gz",
-            sha256="ee2a7223bc8dbdc4f482db1134bcf441178dafb833492b71ca4c22090c58ce72",
+            checksum="ee2a7223bc8dbdc4f482db1134bcf441178dafb833492b71ca4c22090c58ce72",
+            digest_type="sha256",
             kind="tar.gz",
-        ),
-        "adb": Package(
-            version=PLATFORM_TOOLS_VERSION,
-            url="https://dl.google.com/android/repository/platform-tools_r36.0.0-darwin.zip",
-            sha256="d3e9fa1df3345cf728586908426615a60863d2632f73f1ce14f0f1349ef000fd",
-            kind="zip",
         ),
     },
     "linux-x86_64": {
         "scrcpy": Package(
             version=SCRCPY_VERSION,
             url="https://github.com/Genymobile/scrcpy/releases/download/v4.1/scrcpy-linux-x86_64-v4.1.tar.gz",
-            sha256="ad56ae8bfeedf41e824945c11dbf55fcb092b3e615b9b486f48a50e30d389635",
+            checksum="ad56ae8bfeedf41e824945c11dbf55fcb092b3e615b9b486f48a50e30d389635",
+            digest_type="sha256",
             kind="tar.gz",
-        ),
-        "adb": Package(
-            version=PLATFORM_TOOLS_VERSION,
-            url="https://dl.google.com/android/repository/platform-tools_r36.0.0-linux.zip",
-            sha256="0ead642c943ffe79701fccca8f5f1c69c4ce4f43df2eefee553f6ccb27cbfbe8",
-            kind="zip",
         ),
     },
 }
@@ -127,7 +133,11 @@ class UnsupportedPlatformError(BinaryFetchError):
 
 
 class ChecksumError(BinaryFetchError):
-    """Raised when a downloaded archive fails SHA-256 verification."""
+    """Raised when a downloaded archive fails digest verification."""
+
+
+class ManifestError(BinaryFetchError):
+    """Raised when Google's repository manifest cannot be fetched or parsed."""
 
 
 class BinaryDownloadError(BinaryFetchError):
@@ -182,33 +192,134 @@ def manual_instructions(name: str, url: str, dest: Path, cause: Exception) -> st
 
 
 def _is_current(name: str) -> bool:
-    """True when the cached binary matches the pinned version."""
+    """True when the cached binary matches the currently-wanted version.
+
+    scrcpy: the recorded version equals the pinned ``SCRCPY_VERSION``.
+    adb: the recorded version equals the latest platform-tools revision
+    from Google's manifest, re-verified at most once per
+    ``ADB_LATEST_CHECK_INTERVAL_S``. When the manifest is unreachable the
+    cached binary stays in use (stale but functional).
+    """
     key = platform_key()
-    pinned = _PACKAGES[key][name].version
-    if not VERSIONS_FILE.exists():
+    dest = BIN_DIR / exe_name(name)
+    if not dest.exists():
         return False
+    recorded = _recorded_versions().get(f"{key}:{name}")
+    if not recorded:
+        return False
+    if name == "adb":
+        return _adb_is_current(key, recorded)
+    return recorded == _PACKAGES[key][name].version
+
+
+def _adb_is_current(key: str, recorded: str) -> bool:
+    """Re-verify a cached adb against the latest platform-tools release.
+
+    Only the check timestamp is refreshed here; the recorded version is
+    updated solely by an install, so it always matches the binary on disk.
+    """
+    checked_at = _recorded_versions().get(f"{key}:adb:checked_at", 0)
+    if time.time() - checked_at < ADB_LATEST_CHECK_INTERVAL_S:
+        return True
     try:
-        recorded = json.loads(VERSIONS_FILE.read_text())
+        latest = _latest_adb_package()
+    except ManifestError:
+        return True  # offline: keep the cached binary rather than fail
+    recorded_now = _recorded_versions()
+    recorded_now[f"{key}:adb:checked_at"] = time.time()
+    VERSIONS_FILE.write_text(json.dumps(recorded_now, indent=2))
+    return recorded == latest.version
+
+
+def _recorded_versions() -> dict:
+    """The versions.json contents (empty when absent or corrupt)."""
+    if not VERSIONS_FILE.exists():
+        return {}
+    try:
+        return json.loads(VERSIONS_FILE.read_text())
     except (OSError, ValueError):
-        return False
-    return recorded.get(f"{key}:{name}") == pinned
+        return {}
 
 
-def _record_pin(name: str) -> None:
-    key = platform_key()
-    pinned = _PACKAGES[key][name].version
-    recorded: dict[str, str] = {}
-    if VERSIONS_FILE.exists():
-        try:
-            recorded = json.loads(VERSIONS_FILE.read_text())
-        except (OSError, ValueError):
-            recorded = {}
-    recorded[f"{key}:{name}"] = pinned
+def _record(name: str, version: str) -> None:
+    """Record the installed version (and, for adb, the check time)."""
+    recorded = _recorded_versions()
+    recorded[f"{platform_key()}:{name}"] = version
+    if name == "adb":
+        recorded[f"{platform_key()}:adb:checked_at"] = time.time()
     VERSIONS_FILE.write_text(json.dumps(recorded, indent=2))
 
 
-def _sha256_of(path: Path) -> str:
-    digest = hashlib.sha256()
+def _latest_adb_package() -> Package:
+    """Resolve the latest platform-tools release for this host.
+
+    Parses Google's repository manifest and returns the newest
+    ``platform-tools`` archive for the current host OS, with the revision
+    as version and Google's published sha1 as checksum. Raises
+    ManifestError when the manifest cannot be fetched or parsed.
+    """
+    host_os = _ADB_HOST_OS[_host_platform()]
+    try:
+        with urllib.request.urlopen(ADB_MANIFEST_URL, timeout=30) as resp:
+            tree = ET.fromstring(resp.read())
+    except (urllib.error.URLError, OSError, ET.ParseError) as exc:
+        raise ManifestError(f"Cannot fetch {ADB_MANIFEST_URL}: {exc}") from exc
+
+    # The manifest binds all namespaces to prefixes (sdk:, common:, ...),
+    # so unprefixed child tags parse without a namespace in ElementTree.
+    for pkg in tree.iter("remotePackage"):
+        if pkg.get("path") != "platform-tools":
+            continue
+        revision = pkg.find("revision")
+        if revision is None:
+            continue
+        major = revision.findtext("major")
+        minor = revision.findtext("minor")
+        micro = revision.findtext("micro")
+        if major is None:
+            continue
+        version = ".".join(part for part in (major, minor, micro) if part is not None)
+        for archive in pkg.iter("archive"):
+            complete = archive.find("complete")
+            if complete is None:
+                continue
+            if archive.findtext("host-os") != host_os:
+                continue
+            url = complete.findtext("url")
+            checksum = complete.findtext("checksum")
+            if not url or not checksum:
+                continue
+            if complete.find("checksum").get("type", "sha1").lower() != "sha1":
+                continue  # refuse a digest we are not set up to verify
+            return Package(
+                version=version,
+                url=ADB_DOWNLOAD_BASE + url,
+                checksum=checksum,
+                digest_type="sha1",
+                kind="zip",
+            )
+    raise ManifestError(
+        f"No platform-tools archive for host OS {host_os!r} in {ADB_MANIFEST_URL}"
+    )
+
+
+def _host_platform() -> str:
+    """sys.platform normalized to the manifest lookup keys."""
+    if sys.platform == "win32":
+        return "win32"
+    if sys.platform == "darwin":
+        return "darwin"
+    if sys.platform.startswith("linux"):
+        return "linux"
+    raise UnsupportedPlatformError(
+        f"Unsupported host platform: {sys.platform} ({platform.machine()})"
+    )
+
+
+def _digest_of(path: Path, digest_type: str) -> str:
+    """Hex digest of a file using the package's digest type."""
+    algorithm = {"sha256": hashlib.sha256, "sha1": hashlib.sha1}[digest_type]
+    digest = algorithm()
     with open(path, "rb") as f:
         for chunk in iter(lambda: f.read(65536), b""):
             digest.update(chunk)
@@ -261,11 +372,12 @@ def _download_and_install(name: str, pkg: Package, dest: Path) -> None:
             _download(pkg.url, archive, f"{name} {pkg.version}")
         except (urllib.error.URLError, OSError) as exc:
             raise BinaryDownloadError(name, pkg.url, dest, exc) from exc
-        actual = _sha256_of(archive)
-        if actual != pkg.sha256:
+        actual = _digest_of(archive, pkg.digest_type)
+        label = pkg.digest_type.upper().replace("SHA", "SHA-")
+        if actual != pkg.checksum:
             raise ChecksumError(
-                f"SHA-256 mismatch for {name} {pkg.version}: "
-                f"expected {pkg.sha256}, got {actual}. "
+                f"{label} mismatch for {name} {pkg.version}: "
+                f"expected {pkg.checksum}, got {actual}. "
                 "The download may be corrupt or tampered with; refusing to install."
             )
         staged = tmpdir / "extracted"
@@ -279,7 +391,7 @@ def _download_and_install(name: str, pkg: Package, dest: Path) -> None:
         shutil.copy2(found, dest)
         if sys.platform != "win32":
             dest.chmod(dest.stat().st_mode | 0o111)
-    _record_pin(name)
+    _record(name, pkg.version)
 
 
 def is_binary_current(name: str) -> bool:
@@ -290,9 +402,13 @@ def is_binary_current(name: str) -> bool:
 def ensure_binary(name: str) -> Path:
     """Return a usable path for ``name`` (``"adb"`` or ``"scrcpy"``).
 
-    Uses the cached download when it matches the pinned version, and
-    downloads + verifies it on first run. Raises BinaryDownloadError
-    (with manual-install instructions) when the download fails.
+    adb resolves to the latest platform-tools release from Google's
+    repository manifest; scrcpy resolves to the pinned release. A cached
+    download is used when it matches the wanted version (adb re-verifies
+    against the manifest at most once per ``ADB_LATEST_CHECK_INTERVAL_S``
+    and is kept in use while offline). Downloads + verify on first run.
+    Raises BinaryDownloadError (with manual-install instructions) when a
+    download fails and no cached binary exists.
     """
     if name not in ("adb", "scrcpy"):
         raise ValueError(f"Unknown binary: {name!r}")
@@ -300,5 +416,14 @@ def ensure_binary(name: str) -> Path:
     dest = BIN_DIR / exe_name(name)
     if dest.exists() and _is_current(name):
         return dest
-    _download_and_install(name, _PACKAGES[key][name], dest)
+    if name == "adb":
+        try:
+            pkg = _latest_adb_package()
+        except ManifestError as exc:
+            if dest.exists():
+                return dest  # stale but usable; manifest unreachable
+            raise BinaryDownloadError(name, ADB_MANIFEST_URL, dest, exc) from exc
+    else:
+        pkg = _PACKAGES[key][name]
+    _download_and_install(name, pkg, dest)
     return dest
