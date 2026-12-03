@@ -225,7 +225,7 @@ def _is_current(name: str) -> bool:
     """
     key = platform_key()
     dest = install_path(name)
-    if not dest.exists():
+    if not dest.is_file():
         return False
     recorded = _recorded_versions().get(f"{key}:{name}")
     if not recorded:
@@ -290,12 +290,20 @@ def _recorded_versions() -> dict:
 
 
 def _record(name: str, version: str) -> None:
-    """Record the installed version (and, for adb, the check time)."""
+    """Record the installed version (and, for adb, the check time).
+
+    Best-effort like ``_stamp``: the binary on disk is usable even if the
+    bookkeeping write fails; an unrecorded install is simply re-checked
+    (and possibly re-downloaded) on the next run.
+    """
     recorded = _recorded_versions()
     recorded[f"{platform_key()}:{name}"] = version
     if name == "adb":
         recorded[f"{platform_key()}:adb:checked_at"] = time.time()
-    VERSIONS_FILE.write_text(json.dumps(recorded, indent=2))
+    try:
+        VERSIONS_FILE.write_text(json.dumps(recorded, indent=2))
+    except OSError as exc:
+        log.warning("Could not update %s: %s", VERSIONS_FILE, exc)
 
 
 def _latest_adb_package() -> Package:
@@ -497,6 +505,14 @@ def install_path(name: str) -> Path:
 
 _ADB_RUNTIME_DLLS = ("adbwinapi.dll", "adbwinusbapi.dll")
 
+# Human-facing fallback for scrcpy offline/migration errors.
+SCRCPY_MANUAL_URL = "https://github.com/Genymobile/scrcpy/releases"
+
+
+def _manual_url(name: str) -> str:
+    """The download page a user should consult for binary ``name``."""
+    return ADB_MANUAL_URL if name == "adb" else SCRCPY_MANUAL_URL
+
 
 def _migrate_legacy_layout(name: str, dest: Path) -> None:
     """Move a pre-per-binary install into ``bin/<name>/``.
@@ -512,8 +528,8 @@ def _migrate_legacy_layout(name: str, dest: Path) -> None:
     legacy_exe = BIN_DIR / exe_name(name)
     if not legacy_exe.is_file():
         return
+    staging = BIN_DIR / f".{name}.legacy"
     try:
-        staging = BIN_DIR / f".{name}.legacy"
         legacy_exe.replace(staging)
         dest.parent.mkdir(parents=True, exist_ok=True)
         staging.replace(dest)
@@ -526,11 +542,43 @@ def _migrate_legacy_layout(name: str, dest: Path) -> None:
             elif name == "scrcpy" and (
                 lower.endswith(".dll") or lower == "scrcpy-server"
             ):
+                # ADB runtime DLLs belong to the legacy adb.exe; if it has
+                # not been migrated yet (e.g. adb_path override skips adb),
+                # leave them so that install keeps loading.
+                if lower in _ADB_RUNTIME_DLLS and (
+                    (BIN_DIR / "adb.exe").is_file()
+                    or (BIN_DIR / exe_name("adb")).is_file()
+                ):
+                    continue
                 sibling.replace(dest.parent / sibling.name)
     except OSError as exc:
-        raise BinaryDownloadError(
-            name, ADB_MANUAL_URL, dest, exc
-        ) from exc  # config falls back to a system binary instead of crashing
+        # Undo the partial migration: put the legacy exe back. On POSIX the
+        # original path (bin/<name>) may now be the install directory, so
+        # fall back to placing it at its new home (bin/<name>/<exe>).
+        if staging.is_file():
+            restored = False
+            for restore_target in (legacy_exe, dest):
+                if restore_target.is_dir():
+                    continue
+                try:
+                    staging.replace(restore_target)
+                    restored = True
+                    break
+                except OSError as restore_exc:
+                    log.warning(
+                        "Could not restore legacy %s to %s: %s",
+                        legacy_exe,
+                        restore_target,
+                        restore_exc,
+                    )
+            if not restored:
+                log.warning(
+                    "Could not restore legacy %s after failed migration; "
+                    "it is left at %s",
+                    legacy_exe,
+                    staging,
+                )
+        raise BinaryDownloadError(name, _manual_url(name), dest, exc) from exc
 
 
 def ensure_binary(name: str) -> Path:
@@ -549,17 +597,17 @@ def ensure_binary(name: str) -> Path:
     key = platform_key()  # raises UnsupportedPlatformError early
     dest = install_path(name)
     _migrate_legacy_layout(name, dest)
-    if dest.exists() and _is_current(name):
+    if dest.is_file() and _is_current(name):
         return dest
     if name == "adb":
         versions = _recorded_versions()
         failed_at = versions.get(f"{key}:adb:manifest_failed_at", 0)
-        if dest.exists() and time.time() - failed_at < ADB_LATEST_CHECK_INTERVAL_S:
+        if dest.is_file() and time.time() - failed_at < ADB_LATEST_CHECK_INTERVAL_S:
             return dest  # a recent manifest failure was already logged; keep cache
         try:
             pkg = _latest_adb_package()
         except ManifestError as exc:
-            if dest.exists():
+            if dest.is_file():
                 log.warning(
                     "adb update check failed; keeping cached binary at %s: %s",
                     dest,

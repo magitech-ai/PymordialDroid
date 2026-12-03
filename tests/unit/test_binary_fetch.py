@@ -893,3 +893,119 @@ def test_stamp_survives_readonly_versions_file(bin_dir, caplog):
         assert "Could not update" in caplog.text
     finally:
         versions.chmod(0o644)
+
+
+def test_scrcpy_migration_leaves_adb_dlls_when_legacy_adb_present(bin_dir):
+    """Reverse migration order: scrcpy first must not steal the adb runtime
+    DLLs away from a still-unmigrated legacy adb.exe (happens when adb_path
+    is overridden); a later adb migration still finds them."""
+    legacy_adb = bin_dir / exe_name("adb")  # bin/adb.exe on Windows, bin/adb on POSIX
+    legacy_adb.parent.mkdir(parents=True, exist_ok=True)
+    legacy_adb.write_bytes(b"legacy adb exe")
+    (bin_dir / "AdbWinApi.dll").write_bytes(b"adb runtime")
+    (bin_dir / "AdbWinUsbApi.dll").write_bytes(b"adb runtime 2")
+    (bin_dir / exe_name("scrcpy")).write_bytes(b"legacy scrcpy")
+    (bin_dir / "SDL3.dll").write_bytes(b"sdl")
+    (bin_dir / "scrcpy-server").write_bytes(b"server blob")
+
+    binary_fetch._migrate_legacy_layout("scrcpy", binary_fetch.install_path("scrcpy"))
+    # scrcpy took its own runtime + blob, but not adb's DLLs
+    assert (bin_dir / "AdbWinApi.dll").read_bytes() == b"adb runtime"
+    assert (bin_dir / "AdbWinUsbApi.dll").read_bytes() == b"adb runtime 2"
+    scrcpy_dir = binary_fetch.install_path("scrcpy").parent
+    assert (scrcpy_dir / "SDL3.dll").read_bytes() == b"sdl"
+    assert (scrcpy_dir / "scrcpy-server").read_bytes() == b"server blob"
+
+    binary_fetch._migrate_legacy_layout("adb", binary_fetch.install_path("adb"))
+    adb_dir = binary_fetch.install_path("adb").parent
+    assert binary_fetch.install_path("adb").read_bytes() == b"legacy adb exe"
+    assert (adb_dir / "AdbWinApi.dll").read_bytes() == b"adb runtime"
+    assert (adb_dir / "AdbWinUsbApi.dll").read_bytes() == b"adb runtime 2"
+    assert not (bin_dir / "AdbWinApi.dll").exists()
+
+
+def test_migration_failure_raises_contract_and_restores(bin_dir):
+    """A mid-migration OSError surfaces as BinaryDownloadError with the
+    binary-specific download page, and the legacy install is restored."""
+    import pathlib
+
+    legacy = bin_dir / exe_name("scrcpy")
+    legacy.parent.mkdir(parents=True, exist_ok=True)
+    legacy.write_bytes(b"legacy scrcpy")
+
+    real_replace = pathlib.Path.replace
+    dest = binary_fetch.install_path("scrcpy")
+    staging = bin_dir / ".scrcpy.legacy"
+    failed_once = False
+
+    def failing_replace(self, target):
+        # Fail exactly the first staging→dest move (the migration step);
+        # let later calls — including the restore fallback to dest — through.
+        nonlocal failed_once
+        if self == staging and target == dest and not failed_once:
+            failed_once = True
+            raise PermissionError(13, "nope")
+        return real_replace(self, target)
+
+    with patch.object(pathlib.Path, "replace", failing_replace):
+        with pytest.raises(BinaryDownloadError) as excinfo:
+            binary_fetch._migrate_legacy_layout("scrcpy", dest)
+    message = str(excinfo.value)
+    assert f"Download: {binary_fetch.SCRCPY_MANUAL_URL}" in message
+    assert binary_fetch.ADB_MANUAL_URL not in message
+    # Partial migration is undone: the exe is back (on POSIX the original
+    # path became the install directory, so it lands at its new home), and
+    # no staging leftovers remain.
+    assert dest.is_file() and dest.read_bytes() == b"legacy scrcpy"
+    assert not (bin_dir / ".scrcpy.legacy").exists()
+
+
+def test_record_survives_readonly_versions_file(bin_dir, caplog):
+    """A successful install on a read-only versions.json completes and
+    warns instead of raising bare OSError past config's contract."""
+    import hashlib
+    import logging
+
+    payload = _fake_adb_zip_bytes()
+    pkg = Package(
+        version="37.0.3",
+        url="https://dl.google.com/android/repository/fake.zip",
+        checksum=hashlib.sha256(payload).hexdigest(),
+        digest_type="sha256",
+        kind="zip",
+    )
+    versions = bin_dir.joinpath("versions.json")
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    versions.write_text("{}")
+    versions.chmod(0o444)
+    try:
+        with (
+            patch.object(
+                binary_fetch,
+                "_download",
+                side_effect=lambda u, d, desc: d.write_bytes(payload),
+            ),
+            caplog.at_level(logging.WARNING, logger="pymordialdroid"),
+        ):
+            dest = binary_fetch.install_path("adb")
+            _download_and_install("adb", pkg, dest)
+        assert dest.is_file()
+        assert "Could not update" in caplog.text
+    finally:
+        versions.chmod(0o644)
+
+
+def test_directory_at_dest_is_not_served(bin_dir):
+    """A directory squatting at the install path is not a usable binary;
+    the cache checks must not return it."""
+    dest = binary_fetch.install_path("adb")
+    dest.mkdir(parents=True, exist_ok=True)
+    with (
+        patch.object(
+            binary_fetch,
+            "_latest_adb_package",
+            side_effect=ManifestError("Cannot fetch manifest: offline"),
+        ),
+        pytest.raises(BinaryDownloadError),
+    ):
+        ensure_binary("adb")
