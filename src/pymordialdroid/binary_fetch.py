@@ -11,8 +11,10 @@ adb always tracks the latest platform-tools release: the version, archive
 URL, and checksum are resolved at download time from Google's repository
 manifest (``repository2-3.xml``), so a new platform-tools release is picked
 up automatically without a code change. A cached adb is re-verified against
-the manifest at most once per ``ADB_LATEST_CHECK_INTERVAL_S`` and is kept
-in use (stale but functional) while offline. scrcpy stays pinned: bump
+the manifest at most once per ``ADB_LATEST_CHECK_INTERVAL_S``; an
+unreachable manifest is stamped the same way so a blackholed network does
+not retry on every launch, and the cached binary stays in use (stale but
+functional) either way. scrcpy stays pinned: bump
 ``SCRCPY_VERSION`` (and the SHA-256 values) to trigger a re-download for
 every user.
 
@@ -29,6 +31,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import platform
 import shutil
 import sys
@@ -36,6 +39,7 @@ import tarfile
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 import zipfile
@@ -46,6 +50,8 @@ from rich.progress import BarColumn, DownloadColumn, Progress, TransferSpeedColu
 
 from .config import DATA_DIR
 
+log = logging.getLogger("pymordialdroid")
+
 BIN_DIR = DATA_DIR / "bin"
 VERSIONS_FILE = BIN_DIR / "versions.json"
 
@@ -54,12 +60,23 @@ SCRCPY_VERSION = "4.1"
 # adb tracks the latest platform-tools release. Google publishes the
 # current revision with per-host archive URLs and sha1 checksums in the
 # repository manifest; the download base serves the archives next to it.
+# Trust note: archive and digest come from the same TLS-protected origin,
+# which catches transport corruption but is not a second, offline trust
+# anchor like a source-reviewed sha256 pin would be.
 ADB_MANIFEST_URL = "https://dl.google.com/android/repository/repository2-3.xml"
 ADB_DOWNLOAD_BASE = "https://dl.google.com/android/repository/"
+# Human-facing fallback for offline-without-cache errors (the manifest is
+# XML, not something a user can "extract a binary from").
+ADB_MANUAL_URL = "https://developer.android.com/tools/releases/platform-tools"
 
 # How often a cached adb is re-verified against the manifest. Within this
-# window the cached binary is trusted without a network round trip.
+# window the cached binary is trusted without a network round trip; the
+# same window applies after a failed check, so a blackholed network does
+# not retry on every launch.
 ADB_LATEST_CHECK_INTERVAL_S = 24 * 3600
+
+# In-process memo for the manifest lookup.
+_LATEST_ADB_MEMO: dict[str, Package] = {}
 
 # Manifest <host-os> values by sys.platform.
 _ADB_HOST_OS = {
@@ -78,6 +95,7 @@ class Package:
     checksum: str
     digest_type: str  # "sha256" or "sha1"
     kind: str  # "zip" or "tar.gz"
+    size: int | None = None  # advertised archive size in bytes, when known
 
 
 # Pinned per-platform scrcpy packages. SHA-256 values verified against
@@ -197,8 +215,10 @@ def _is_current(name: str) -> bool:
     scrcpy: the recorded version equals the pinned ``SCRCPY_VERSION``.
     adb: the recorded version equals the latest platform-tools revision
     from Google's manifest, re-verified at most once per
-    ``ADB_LATEST_CHECK_INTERVAL_S``. When the manifest is unreachable the
-    cached binary stays in use (stale but functional).
+    ``ADB_LATEST_CHECK_INTERVAL_S`` (online) or per manifest-failure stamp
+    (offline). Crucially this is a pure predicate on the update-pending
+    path: no timestamp is written when an update is due, so the caller's
+    follow-up ``ensure_binary`` still sees the update and downloads it.
     """
     key = platform_key()
     dest = BIN_DIR / exe_name(name)
@@ -215,30 +235,48 @@ def _is_current(name: str) -> bool:
 def _adb_is_current(key: str, recorded: str) -> bool:
     """Re-verify a cached adb against the latest platform-tools release.
 
-    Only the check timestamp is refreshed here; the recorded version is
-    updated solely by an install, so it always matches the binary on disk.
+    The recorded version is updated solely by an install, so it always
+    matches the binary on disk. Stamps are written only when the cache is
+    confirmed (``checked_at``) or the manifest is unreachable
+    (``manifest_failed_at``) — never while an update is pending, which is
+    what keeps the ``is_binary_current`` → ``ensure_binary`` sequence in
+    ``config.py`` honest.
     """
-    checked_at = _recorded_versions().get(f"{key}:adb:checked_at", 0)
-    if time.time() - checked_at < ADB_LATEST_CHECK_INTERVAL_S:
+    versions = _recorded_versions()
+    last_check = max(
+        versions.get(f"{key}:adb:checked_at", 0),
+        versions.get(f"{key}:adb:manifest_failed_at", 0),
+    )
+    if time.time() - last_check < ADB_LATEST_CHECK_INTERVAL_S:
         return True
     try:
         latest = _latest_adb_package()
-    except ManifestError:
-        return True  # offline: keep the cached binary rather than fail
-    recorded_now = _recorded_versions()
-    recorded_now[f"{key}:adb:checked_at"] = time.time()
-    VERSIONS_FILE.write_text(json.dumps(recorded_now, indent=2))
-    return recorded == latest.version
+    except ManifestError as exc:
+        log.warning("adb update check failed; keeping cached binary: %s", exc)
+        _stamp(key, "adb:manifest_failed_at", time.time())
+        return True
+    if recorded == latest.version:
+        _stamp(key, "adb:checked_at", time.time())
+        return True
+    return False  # update pending: leave unstamped so ensure_binary downloads
+
+
+def _stamp(key: str, suffix: str, value: float) -> None:
+    """Record one timestamp field in versions.json."""
+    recorded = _recorded_versions()
+    recorded[f"{key}:{suffix}"] = value
+    VERSIONS_FILE.write_text(json.dumps(recorded, indent=2))
 
 
 def _recorded_versions() -> dict:
-    """The versions.json contents (empty when absent or corrupt)."""
+    """The versions.json contents (empty when absent, corrupt, or not an object)."""
     if not VERSIONS_FILE.exists():
         return {}
     try:
-        return json.loads(VERSIONS_FILE.read_text())
+        recorded = json.loads(VERSIONS_FILE.read_text())
     except (OSError, ValueError):
         return {}
+    return recorded if isinstance(recorded, dict) else {}
 
 
 def _record(name: str, version: str) -> None:
@@ -255,9 +293,14 @@ def _latest_adb_package() -> Package:
 
     Parses Google's repository manifest and returns the newest
     ``platform-tools`` archive for the current host OS, with the revision
-    as version and Google's published sha1 as checksum. Raises
-    ManifestError when the manifest cannot be fetched or parsed.
+    as version, Google's published sha1 as checksum, and the archive size
+    for a cheap pre-digest integrity check. Results are memoized per
+    process so the ``is_binary_current`` → ``ensure_binary`` sequence
+    fetches the manifest once. Raises ManifestError when the manifest
+    cannot be fetched or parsed, or yields no usable archive.
     """
+    if "pkg" in _LATEST_ADB_MEMO:
+        return _LATEST_ADB_MEMO["pkg"]
     host_os = _ADB_HOST_OS[_host_platform()]
     try:
         with urllib.request.urlopen(ADB_MANIFEST_URL, timeout=30) as resp:
@@ -269,6 +312,8 @@ def _latest_adb_package() -> Package:
     # so unprefixed child tags parse without a namespace in ElementTree.
     for pkg in tree.iter("remotePackage"):
         if pkg.get("path") != "platform-tools":
+            continue
+        if pkg.find("obsolete") is not None:
             continue
         revision = pkg.find("revision")
         if revision is None:
@@ -291,13 +336,25 @@ def _latest_adb_package() -> Package:
                 continue
             if complete.find("checksum").get("type", "sha1").lower() != "sha1":
                 continue  # refuse a digest we are not set up to verify
-            return Package(
+            parsed = urllib.parse.urlparse(url)
+            if parsed.scheme or parsed.netloc or url.startswith("/") or ".." in url:
+                log.warning(
+                    "Manifest advertises a non-filename platform-tools url %r; ignoring",
+                    url,
+                )
+                continue
+            size_text = complete.findtext("size")
+            size = int(size_text) if size_text and size_text.isdigit() else None
+            resolved = Package(
                 version=version,
                 url=ADB_DOWNLOAD_BASE + url,
                 checksum=checksum,
                 digest_type="sha1",
                 kind="zip",
+                size=size,
             )
+            _LATEST_ADB_MEMO["pkg"] = resolved
+            return resolved
     raise ManifestError(
         f"No platform-tools archive for host OS {host_os!r} in {ADB_MANIFEST_URL}"
     )
@@ -372,6 +429,12 @@ def _download_and_install(name: str, pkg: Package, dest: Path) -> None:
             _download(pkg.url, archive, f"{name} {pkg.version}")
         except (urllib.error.URLError, OSError) as exc:
             raise BinaryDownloadError(name, pkg.url, dest, exc) from exc
+        if pkg.size is not None and archive.stat().st_size != pkg.size:
+            raise ChecksumError(
+                f"Size mismatch for {name} {pkg.version}: "
+                f"expected {pkg.size} bytes, got {archive.stat().st_size}. "
+                "The download may be corrupt or tampered with; refusing to install."
+            )
         actual = _digest_of(archive, pkg.digest_type)
         label = pkg.digest_type.upper().replace("SHA", "SHA-")
         if actual != pkg.checksum:
@@ -389,6 +452,12 @@ def _download_and_install(name: str, pkg: Package, dest: Path) -> None:
                 f"Downloaded {name} {pkg.version} but found no {exe} inside the archive."
             )
         shutil.copy2(found, dest)
+        # Windows archives ship runtime DLLs (AdbWinApi.dll for adb.exe,
+        # SDL/ffmpeg DLLs for scrcpy.exe) next to the executable; without
+        # them the copied exe cannot load. Copy every sibling DLL.
+        for sibling in found.parent.iterdir():
+            if sibling.suffix.lower() == ".dll":
+                shutil.copy2(sibling, dest.parent / sibling.name)
         if sys.platform != "win32":
             dest.chmod(dest.stat().st_mode | 0o111)
     _record(name, pkg.version)
@@ -422,7 +491,7 @@ def ensure_binary(name: str) -> Path:
         except ManifestError as exc:
             if dest.exists():
                 return dest  # stale but usable; manifest unreachable
-            raise BinaryDownloadError(name, ADB_MANIFEST_URL, dest, exc) from exc
+            raise BinaryDownloadError(name, ADB_MANUAL_URL, dest, exc) from exc
     else:
         pkg = _PACKAGES[key][name]
     _download_and_install(name, pkg, dest)
