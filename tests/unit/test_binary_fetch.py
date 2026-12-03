@@ -1169,13 +1169,16 @@ def test_sidecar_newer_version_wins_over_stale_versions_record(bin_dir):
     dest = binary_fetch.install_path("adb")
     dest.parent.mkdir(parents=True, exist_ok=True)
     dest.write_bytes(b"installed 37.0.3 exe")
-    stale_at = time.time() - binary_fetch.ADB_LATEST_CHECK_INTERVAL_S * 2
-    recent_at = time.time()
+    # Both timestamps are outside the freshness window (so the manifest is
+    # consulted and the version comparison decides), but the sidecar is
+    # the newer record.
+    stale_at = time.time() - binary_fetch.ADB_LATEST_CHECK_INTERVAL_S * 3
+    less_stale_at = time.time() - binary_fetch.ADB_LATEST_CHECK_INTERVAL_S * 1.5
     bin_dir.joinpath("versions.json").write_text(
         json.dumps({f"{key}:adb": "37.0.2", f"{key}:adb:checked_at": stale_at})
     )
     binary_fetch._sidecar_path("adb").write_text(
-        json.dumps({"version": "37.0.3", "checked_at": recent_at})
+        json.dumps({"version": "37.0.3", "checked_at": less_stale_at})
     )
     with (
         patch.object(binary_fetch, "_latest_adb_package", lambda: pkg),
