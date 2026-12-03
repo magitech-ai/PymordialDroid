@@ -41,6 +41,8 @@ dev = [
     "pytest>=9.0.0",
     "pytest-mock>=3.14.0",
     "ruff>=0.9.0",
+    "mkdocs-material>=9.8.1",
+    "mkdocstrings[python]>=1.0.8",
 ]
 
 [tool.ruff]

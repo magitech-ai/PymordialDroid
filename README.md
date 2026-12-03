@@ -118,4 +118,4 @@ Configuration files are located at `%USERPROFILE%\.pymordialdroid\` on Windows (
 - `fleet_inventory.json`: Device records (serial, IP, port, custom name).
 - `viewer_layout.json`: Open viewer states for session restoration.
 
-For full architecture and setup documentation, see the [PymordialDroid Architecture Guide](.agents/knowledge/pymordialdroid/architecture.md) or explore the [knowledge base index](.agents/knowledge/index.md).
+For full documentation — the CLI reference, configuration, and API — see the [PymordialDroid documentation site](https://magitech-ai.github.io/PymordialDroid/) (source in [`docs/`](docs/index.md)), the architecture guide in [.agents/knowledge/pymordialdroid/architecture.md](.agents/knowledge/pymordialdroid/architecture.md), and the runnable [`examples/`](examples/).
