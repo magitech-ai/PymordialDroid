@@ -238,13 +238,14 @@ def _is_current(name: str) -> bool:
 def _adb_is_current(key: str, recorded: str) -> bool:
     """Re-verify a cached adb against the latest platform-tools release.
 
-    The recorded version is updated solely by an install, so it always
-    matches the binary on disk. Stamps are written only when the cache is
-    confirmed (``checked_at``) or the manifest is unreachable
-    (``manifest_failed_at``) — never while an update is pending, which is
-    what keeps the ``is_binary_current`` → ``ensure_binary`` sequence in
-    ``config.py`` honest. The install-time sidecar timestamp counts as a
-    last check when versions.json is unwritable.
+    The recorded version is updated solely by an install and by cache
+    confirmations (below), so it always matches the binary on disk. Stamps
+    are written only when the cache is confirmed or the manifest is
+    unreachable (``manifest_failed_at``) — never while an update is
+    pending, which is what keeps the ``is_binary_current`` →
+    ``ensure_binary`` sequence in ``config.py`` honest. The install-time
+    sidecar timestamp counts as a last check when versions.json is
+    unwritable.
     """
     versions = _recorded_versions()
     sidecar_checked_at = _read_sidecar("adb").get("checked_at", 0)
@@ -262,7 +263,13 @@ def _adb_is_current(key: str, recorded: str) -> bool:
         _stamp(key, "adb:manifest_failed_at", time.time())
         return True
     if recorded == latest.version:
-        _stamp(key, "adb:checked_at", time.time())
+        # Confirm the cache by recording the confirmed version itself —
+        # not just a timestamp. A bare timestamp would let an older
+        # versions.json version out-fresh a newer sidecar record after a
+        # read-only→writable transition, costing one redundant re-download
+        # at the next window; recording the version (which also drops a
+        # stale sidecar) keeps the two records consistent.
+        _record("adb", recorded)
         return True
     return False  # update pending: leave unstamped so ensure_binary downloads
 
@@ -596,6 +603,13 @@ def _migrate_siblings(
 
     Iterates sorted, so the migration order — and any test failure
     injection that depends on it — is deterministic.
+
+    Intended adoption behavior: because the completion sweep runs whenever
+    the exe is installed (see ``_migrate_legacy_layout``), any stray
+    ``*.dll`` (or, for scrcpy, ``scrcpy-server``) parked at bin/ root is
+    adopted into ``bin/<name>/`` on the next call. Harmless in the normal
+    layout; only surprising if something else legitimately keeps matching
+    files there.
     """
     for sibling in sorted(BIN_DIR.iterdir()):
         if not sibling.is_file():
@@ -638,6 +652,12 @@ def _migrate_legacy_layout(name: str, dest: Path) -> None:
     dependent on a legacy exe still existing. A stranded
     ``bin/.<name>.legacy`` staging file from a previous failed run is
     recovered or discarded on the next call.
+
+    Known limit of that best-effort contract: if the completion sweep
+    persistently fails (e.g. permissions), a Windows adb can remain
+    installed without its runtime DLLs while the cache reports current —
+    the warning is logged, but the binary fails at exec with a loader
+    error rather than surfacing the manual-install message.
     """
     staging = BIN_DIR / f".{name}.legacy"
     if staging.is_file():

@@ -1280,3 +1280,41 @@ def test_sibling_migration_order_is_sorted(bin_dir):
         )
     dll_moves = [name for name in move_order]
     assert dll_moves.index("SDL3.dll") < dll_moves.index("zzz.dll")
+
+
+def test_cache_confirmation_records_confirmed_version(bin_dir):
+    """Confirming the cache must record the confirmed version, not just a
+    timestamp: after a read-only→writable transition, a bare checked_at
+    stamp would let the older versions.json record out-fresh the newer
+    sidecar and cost one redundant re-download at the next window."""
+    key = binary_fetch.platform_key()
+    dest = binary_fetch.install_path("adb")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_bytes(b"installed 37.0.3 exe")
+    # versions.json: older readable record; sidecar: newer, window-expired.
+    stale_at = time.time() - binary_fetch.ADB_LATEST_CHECK_INTERVAL_S * 3
+    less_stale_at = time.time() - binary_fetch.ADB_LATEST_CHECK_INTERVAL_S * 1.5
+    bin_dir.joinpath("versions.json").write_text(
+        json.dumps({f"{key}:adb": "37.0.2", f"{key}:adb:checked_at": stale_at})
+    )
+    binary_fetch._sidecar_path("adb").write_text(
+        json.dumps({"version": "37.0.3", "checked_at": less_stale_at})
+    )
+    pkg = Package(
+        version="37.0.3",
+        url="https://dl.google.com/android/repository/fake.zip",
+        checksum="a" * 40,
+        digest_type="sha1",
+        kind="zip",
+    )
+    with patch.object(binary_fetch, "_latest_adb_package", lambda: pkg):
+        assert binary_fetch.is_binary_current("adb") is True
+    versions = json.loads((bin_dir / "versions.json").read_text())
+    assert versions[f"{key}:adb"] == "37.0.3"  # confirmed version recorded
+    assert versions[f"{key}:adb:checked_at"] > stale_at
+    assert not binary_fetch._sidecar_path("adb").exists()  # records reconciled
+    # And the reconciled record still serves the cache without a download.
+    with patch.object(
+        binary_fetch, "_latest_adb_package", side_effect=AssertionError("no fetch")
+    ):
+        assert binary_fetch.is_binary_current("adb") is True
