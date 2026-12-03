@@ -21,3 +21,6 @@ evidence_*.mp4
 .kilo/
 src/pymordialdroid/bin/
 touch_validation/
+
+# Agent session metadata (worktree-local, never shipped)
+.session

@@ -116,15 +116,15 @@ def _bundled_or_downloaded(exe: str, name: str, bundle_dir: Path | None = None) 
         return bundled
     # Local import: binary_fetch imports DATA_DIR from this module.
     from .binary_fetch import (
-        BIN_DIR,
         BinaryDownloadError,
         UnsupportedPlatformError,
         ensure_binary,
+        install_path,
         is_binary_current,
     )
 
     try:
-        cached = BIN_DIR / exe
+        cached = install_path(name)
         if cached.exists() and is_binary_current(name):
             return cached
         return ensure_binary(name)

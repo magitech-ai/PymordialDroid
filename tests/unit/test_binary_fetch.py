@@ -52,7 +52,7 @@ def test_exe_name_matches_platform():
 
 
 def test_ensure_binary_skips_download_when_present(bin_dir):
-    exe = bin_dir / exe_name("adb")
+    exe = binary_fetch.install_path("adb")
     exe.parent.mkdir(parents=True, exist_ok=True)
     exe.touch()
     with (
@@ -88,7 +88,7 @@ def test_checksum_mismatch_raises(bin_dir):
         digest_type="sha256",
         kind="zip",
     )
-    dest = bin_dir / exe_name("scrcpy")
+    dest = binary_fetch.install_path("scrcpy")
     with patch.object(binary_fetch, "_download", side_effect=_write_garbage_download):
         with pytest.raises(ChecksumError) as excinfo:
             _download_and_install("scrcpy", pkg, dest)
@@ -226,7 +226,7 @@ def test_ensure_binary_adb_downloads_latest(bin_dir, monkeypatch):
     monkeypatch.setattr(
         binary_fetch, "_download", lambda url, dest, desc: dest.write_bytes(payload)
     )
-    exe = bin_dir / exe_name("adb")
+    exe = binary_fetch.install_path("adb")
     assert ensure_binary("adb") == exe
     recorded = json.loads((bin_dir / "versions.json").read_text())
     key = binary_fetch.platform_key()
@@ -236,7 +236,7 @@ def test_ensure_binary_adb_downloads_latest(bin_dir, monkeypatch):
 
 
 def test_ensure_binary_adb_keeps_cache_within_check_window(bin_dir, monkeypatch):
-    exe = bin_dir / exe_name("adb")
+    exe = binary_fetch.install_path("adb")
     exe.parent.mkdir(parents=True, exist_ok=True)
     exe.touch()
     key = binary_fetch.platform_key()
@@ -257,7 +257,7 @@ def test_ensure_binary_adb_keeps_cache_within_check_window(bin_dir, monkeypatch)
 
 
 def test_ensure_binary_adb_uses_cache_when_offline(bin_dir, monkeypatch):
-    exe = bin_dir / exe_name("adb")
+    exe = binary_fetch.install_path("adb")
     exe.parent.mkdir(parents=True, exist_ok=True)
     exe.touch()
     key = binary_fetch.platform_key()
@@ -296,7 +296,7 @@ def test_ensure_binary_adb_updates_when_latest_changes(bin_dir, monkeypatch):
     import hashlib
 
     payload = _fake_adb_zip_bytes()
-    exe = bin_dir / exe_name("adb")
+    exe = binary_fetch.install_path("adb")
     exe.parent.mkdir(parents=True, exist_ok=True)
     exe.write_bytes(b"old binary")
     key = binary_fetch.platform_key()
@@ -330,7 +330,7 @@ def test_adb_sha1_mismatch_raises(bin_dir):
         digest_type="sha1",
         kind="zip",
     )
-    dest = bin_dir / exe_name("adb")
+    dest = binary_fetch.install_path("adb")
     with patch.object(binary_fetch, "_download", side_effect=_write_garbage_download):
         with pytest.raises(ChecksumError) as excinfo:
             _download_and_install("adb", pkg, dest)
@@ -368,7 +368,7 @@ def test_config_two_call_sequence_downloads_stale_adb(bin_dir, monkeypatch):
         digest_type="sha256",
         kind="zip",
     )
-    exe = bin_dir / exe_name("adb")
+    exe = binary_fetch.install_path("adb")
     exe.parent.mkdir(parents=True, exist_ok=True)
     exe.write_bytes(b"old binary")
     key = binary_fetch.platform_key()
@@ -394,7 +394,7 @@ def test_config_two_call_sequence_downloads_stale_adb(bin_dir, monkeypatch):
 
 def test_adb_update_pending_does_not_stamp_checked_at(bin_dir, monkeypatch):
     key = binary_fetch.platform_key()
-    exe = bin_dir / exe_name("adb")
+    exe = binary_fetch.install_path("adb")
     exe.parent.mkdir(parents=True, exist_ok=True)
     exe.touch()
     old_checked = time.time() - binary_fetch.ADB_LATEST_CHECK_INTERVAL_S * 2
@@ -417,7 +417,7 @@ def test_adb_update_pending_does_not_stamp_checked_at(bin_dir, monkeypatch):
 
 def test_adb_stamps_checked_at_when_cache_confirmed(bin_dir, monkeypatch):
     key = binary_fetch.platform_key()
-    exe = bin_dir / exe_name("adb")
+    exe = binary_fetch.install_path("adb")
     exe.parent.mkdir(parents=True, exist_ok=True)
     exe.touch()
     old_checked = time.time() - binary_fetch.ADB_LATEST_CHECK_INTERVAL_S * 2
@@ -441,7 +441,7 @@ def test_adb_failure_stamp_prevents_retry_loop(bin_dir, monkeypatch):
     """An unreachable manifest stamps manifest_failed_at so subsequent
     calls inside the window do not re-fetch."""
     key = binary_fetch.platform_key()
-    exe = bin_dir / exe_name("adb")
+    exe = binary_fetch.install_path("adb")
     exe.parent.mkdir(parents=True, exist_ok=True)
     exe.touch()
     old_checked = time.time() - binary_fetch.ADB_LATEST_CHECK_INTERVAL_S * 2
@@ -554,7 +554,7 @@ def test_download_size_mismatch_raises(bin_dir):
         kind="zip",
         size=len(payload) + 1,
     )
-    dest = bin_dir / exe_name("adb")
+    dest = binary_fetch.install_path("adb")
     with patch.object(
         binary_fetch, "_download", lambda url, dest, desc: dest.write_bytes(payload)
     ):
@@ -583,17 +583,17 @@ def test_download_copies_sibling_dlls(bin_dir):
         digest_type="sha256",
         kind="zip",
     )
-    dest = bin_dir / exe_name("adb")
+    dest = binary_fetch.install_path("adb")
     with patch.object(
         binary_fetch, "_download", lambda url, dest, desc: dest.write_bytes(payload)
     ):
         _download_and_install("adb", pkg, dest)
-    assert (bin_dir / "AdbWinApi.dll").exists()
-    assert (bin_dir / "AdbWinUsbApi.dll").exists()
+    assert (dest.parent / "AdbWinApi.dll").exists()
+    assert (dest.parent / "AdbWinUsbApi.dll").exists()
 
 
 def test_recorded_versions_non_dict_is_ignored(bin_dir):
-    exe = bin_dir / exe_name("adb")
+    exe = binary_fetch.install_path("adb")
     exe.parent.mkdir(parents=True, exist_ok=True)
     exe.touch()
     bin_dir.joinpath("versions.json").write_text(json.dumps(["not", "a", "dict"]))
@@ -613,3 +613,399 @@ def test_latest_adb_package_reads_manifest_size(monkeypatch):
         lambda url, timeout: _FakeResponse(MANIFEST_XML),
     )
     assert _latest_adb_package().size == 9571024
+
+
+def test_memo_hits_within_window_and_expires(bin_dir, monkeypatch):
+    """The per-process manifest memo serves one fetch per sequence and
+    re-resolves once the memo ages past the check interval."""
+    calls = []
+
+    def counting_urlopen(url, timeout):
+        calls.append(url)
+        return _FakeResponse(MANIFEST_XML)
+
+    monkeypatch.setattr(binary_fetch, "_host_platform", lambda: "linux")
+    monkeypatch.setattr(binary_fetch.urllib.request, "urlopen", counting_urlopen)
+    first = _latest_adb_package()
+    second = _latest_adb_package()
+    assert first == second
+    assert len(calls) == 1  # memo hit, no second fetch
+
+    resolved_at, pkg = binary_fetch._LATEST_ADB_MEMO["pkg"]
+    binary_fetch._LATEST_ADB_MEMO["pkg"] = (
+        resolved_at - binary_fetch.ADB_LATEST_CHECK_INTERVAL_S,
+        pkg,
+    )
+    _latest_adb_package()
+    assert len(calls) == 2  # expired memo re-resolves
+
+
+def test_install_dirs_are_isolated(bin_dir):
+    """adb's and scrcpy's runtime DLLs live in separate directories, so one
+    install cannot overwrite the other's DLLs."""
+    import hashlib
+
+    adb_buffer = io.BytesIO()
+    with zipfile.ZipFile(adb_buffer, "w") as zf:
+        zf.writestr("platform-tools/adb", b"adb exe")
+        zf.writestr("platform-tools/adb.exe", b"adb exe")
+        zf.writestr("platform-tools/AdbWinApi.dll", b"adb runtime")
+    adb_payload = adb_buffer.getvalue()
+    adb_pkg = Package(
+        version="37.0.3",
+        url="https://dl.google.com/android/repository/fake.zip",
+        checksum=hashlib.sha256(adb_payload).hexdigest(),
+        digest_type="sha256",
+        kind="zip",
+    )
+    with patch.object(
+        binary_fetch,
+        "_download",
+        side_effect=lambda u, d, desc: d.write_bytes(adb_payload),
+    ):
+        _download_and_install("adb", adb_pkg, binary_fetch.install_path("adb"))
+
+    scrcpy_buffer = io.BytesIO()
+    with zipfile.ZipFile(scrcpy_buffer, "w") as zf:
+        zf.writestr("scrcpy/scrcpy", b"scrcpy exe")
+        zf.writestr("scrcpy/scrcpy.exe", b"scrcpy exe")
+        zf.writestr("scrcpy/AdbWinApi.dll", b"scrcpy runtime")
+    scrcpy_payload = scrcpy_buffer.getvalue()
+    scrcpy_pkg = Package(
+        version="4.1",
+        url="https://github.com/Genymobile/scrcpy/releases/download/v4.1/fake.zip",
+        checksum=hashlib.sha256(scrcpy_payload).hexdigest(),
+        digest_type="sha256",
+        kind="zip",
+    )
+    with patch.object(
+        binary_fetch,
+        "_download",
+        side_effect=lambda u, d, desc: d.write_bytes(scrcpy_payload),
+    ):
+        _download_and_install("scrcpy", scrcpy_pkg, binary_fetch.install_path("scrcpy"))
+
+    adb_dll = binary_fetch.install_path("adb").parent / "AdbWinApi.dll"
+    scrcpy_dll = binary_fetch.install_path("scrcpy").parent / "AdbWinApi.dll"
+    assert adb_dll.read_bytes() == b"adb runtime"
+    assert scrcpy_dll.read_bytes() == b"scrcpy runtime"
+
+
+def test_scrcpy_server_blob_installed_next_to_binary(bin_dir):
+    import hashlib
+
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as zf:
+        zf.writestr("scrcpy/scrcpy", b"scrcpy exe")
+        zf.writestr("scrcpy/scrcpy.exe", b"scrcpy exe")
+        zf.writestr("scrcpy/scrcpy-server", b"fake server blob")
+    payload = buffer.getvalue()
+    pkg = Package(
+        version="4.1",
+        url="https://github.com/Genymobile/scrcpy/releases/download/v4.1/fake.zip",
+        checksum=hashlib.sha256(payload).hexdigest(),
+        digest_type="sha256",
+        kind="zip",
+    )
+    with patch.object(
+        binary_fetch, "_download", side_effect=lambda u, d, desc: d.write_bytes(payload)
+    ):
+        _download_and_install("scrcpy", pkg, binary_fetch.install_path("scrcpy"))
+    blob = binary_fetch.install_path("scrcpy").parent / "scrcpy-server"
+    assert blob.is_file()
+    assert blob.read_bytes() == b"fake server blob"
+
+
+def test_offline_fallback_stamps_and_warns(bin_dir, caplog):
+    """Cached-but-unrecorded adb + unreachable manifest: keep the binary,
+    stamp the failure so later launches do not retry, and warn loudly."""
+    import logging
+
+    dest = binary_fetch.install_path("adb")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.touch()
+    with (
+        patch.object(
+            binary_fetch,
+            "_latest_adb_package",
+            side_effect=ManifestError(
+                f"Cannot fetch {binary_fetch.ADB_MANIFEST_URL}: offline"
+            ),
+        ),
+        caplog.at_level(logging.WARNING, logger="pymordialdroid"),
+        patch.object(binary_fetch, "_download_and_install") as dl,
+    ):
+        assert ensure_binary("adb") == dest
+        dl.assert_not_called()
+    key = binary_fetch.platform_key()
+    recorded = json.loads((bin_dir / "versions.json").read_text())
+    assert recorded[f"{key}:adb:manifest_failed_at"] > 0
+    assert "keeping cached binary" in caplog.text
+
+
+def test_manual_instructions_download_line(bin_dir):
+    """The offline-no-cache message's actionable line points at the
+    platform-tools page, even though the cause quotes the manifest URL."""
+    with (
+        patch.object(
+            binary_fetch,
+            "_latest_adb_package",
+            side_effect=ManifestError(
+                f"Cannot fetch {binary_fetch.ADB_MANIFEST_URL}: offline"
+            ),
+        ),
+        pytest.raises(BinaryDownloadError) as excinfo,
+    ):
+        ensure_binary("adb")
+    message = str(excinfo.value)
+    assert f"Download: {binary_fetch.ADB_MANUAL_URL}" in message
+    # The cause may quote the manifest; the instruction line must not.
+    download_line = next(
+        line for line in message.splitlines() if line.strip().startswith("1. Download")
+    )
+    assert binary_fetch.ADB_MANUAL_URL in download_line
+    assert binary_fetch.ADB_MANIFEST_URL not in download_line
+
+
+def test_legacy_posix_layout_migrates_without_download(bin_dir, monkeypatch):
+    """#27 left bin/adb as a regular file; the upgrade must move it into
+    bin/adb/adb and keep serving it — no crash, no re-download."""
+    key = binary_fetch.platform_key()
+    legacy = bin_dir / exe_name("adb")
+    legacy.parent.mkdir(parents=True, exist_ok=True)
+    legacy.write_bytes(b"migrated exe")
+    recorded = {
+        f"{key}:adb": "37.0.3",
+        f"{key}:adb:checked_at": time.time(),
+    }
+    bin_dir.joinpath("versions.json").write_text(json.dumps(recorded))
+    with patch.object(
+        binary_fetch, "_latest_adb_package", side_effect=AssertionError("no download")
+    ):
+        dest = ensure_binary("adb")
+    assert dest == binary_fetch.install_path("adb")
+    assert legacy.is_dir()  # the file became the directory
+    assert not legacy.is_file()
+    assert dest.read_bytes() == b"migrated exe"
+    assert not (bin_dir / ".adb.legacy").exists()
+
+
+def test_legacy_windows_layout_moves_runtime_dlls(bin_dir):
+    legacy_exe = bin_dir / exe_name("adb")  # adb.exe on Windows
+    legacy_exe.parent.mkdir(parents=True, exist_ok=True)
+    legacy_exe.write_bytes(b"legacy adb.exe")
+    (bin_dir / "AdbWinApi.dll").write_bytes(b"adb runtime")
+    (bin_dir / "AdbWinUsbApi.dll").write_bytes(b"adb runtime 2")
+    dest = binary_fetch.install_path("adb")
+    binary_fetch._migrate_legacy_layout("adb", dest)
+    assert dest.read_bytes() == b"legacy adb.exe"
+    assert (dest.parent / "AdbWinApi.dll").read_bytes() == b"adb runtime"
+    assert (dest.parent / "AdbWinUsbApi.dll").read_bytes() == b"adb runtime 2"
+    assert not (bin_dir / "AdbWinApi.dll").exists()
+
+
+def test_legacy_scrcpy_layout_moves_dlls_and_server_blob(bin_dir):
+    legacy_exe = bin_dir / exe_name("scrcpy")
+    legacy_exe.parent.mkdir(parents=True, exist_ok=True)
+    legacy_exe.write_bytes(b"legacy scrcpy")
+    (bin_dir / "SDL3.dll").write_bytes(b"sdl")
+    (bin_dir / "scrcpy-server").write_bytes(b"server blob")
+    dest = binary_fetch.install_path("scrcpy")
+    binary_fetch._migrate_legacy_layout("scrcpy", dest)
+    assert dest.read_bytes() == b"legacy scrcpy"
+    assert (dest.parent / "SDL3.dll").read_bytes() == b"sdl"
+    assert (dest.parent / "scrcpy-server").read_bytes() == b"server blob"
+    assert not (bin_dir / "scrcpy-server").exists()
+
+
+def test_offline_failure_stamp_suppresses_retry(bin_dir):
+    """After a manifest failure, a second ensure_binary on the cached
+    (unrecorded) binary must not touch the network again."""
+    dest = binary_fetch.install_path("adb")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.touch()
+    with (
+        patch.object(
+            binary_fetch,
+            "_latest_adb_package",
+            side_effect=ManifestError("Cannot fetch manifest: offline"),
+        ) as fetch,
+        patch.object(binary_fetch, "_download_and_install") as dl,
+    ):
+        assert ensure_binary("adb") == dest
+        assert ensure_binary("adb") == dest
+        assert dl.assert_not_called() is None
+        fetch.assert_called_once()
+
+
+def test_mkdir_failure_raises_binary_download_error(bin_dir):
+    """Install-dir creation failures surface as BinaryDownloadError (the
+    contract config.py catches), not a raw OSError."""
+    import hashlib
+    import pathlib
+
+    payload = _fake_adb_zip_bytes()
+    pkg = Package(
+        version="37.0.3",
+        url="https://dl.google.com/android/repository/fake.zip",
+        checksum=hashlib.sha256(payload).hexdigest(),
+        digest_type="sha256",
+        kind="zip",
+    )
+    dest = binary_fetch.install_path("adb")
+    with (
+        patch.object(
+            pathlib.Path,
+            "mkdir",
+            side_effect=PermissionError(13, "permission denied"),
+        ),
+        patch.object(
+            binary_fetch,
+            "_download",
+            side_effect=lambda u, d, desc: d.write_bytes(payload),
+        ),
+        pytest.raises(BinaryDownloadError),
+    ):
+        _download_and_install("adb", pkg, dest)
+
+
+def test_stamp_survives_readonly_versions_file(bin_dir, caplog):
+    """A read-only versions.json must not turn the offline bookkeeping
+    write into a startup failure."""
+    import logging
+
+    dest = binary_fetch.install_path("adb")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.touch()
+    versions = bin_dir.joinpath("versions.json")
+    versions.write_text("{}")
+    versions.chmod(0o444)
+    try:
+        with (
+            patch.object(
+                binary_fetch,
+                "_latest_adb_package",
+                side_effect=ManifestError("Cannot fetch manifest: offline"),
+            ),
+            caplog.at_level(logging.WARNING, logger="pymordialdroid"),
+        ):
+            assert ensure_binary("adb") == dest  # fail-open, no OSError
+        assert "Could not update" in caplog.text
+    finally:
+        versions.chmod(0o644)
+
+
+def test_scrcpy_migration_leaves_adb_dlls_when_legacy_adb_present(bin_dir):
+    """Reverse migration order: scrcpy first must not steal the adb runtime
+    DLLs away from a still-unmigrated legacy adb.exe (happens when adb_path
+    is overridden); a later adb migration still finds them."""
+    legacy_adb = bin_dir / exe_name("adb")  # bin/adb.exe on Windows, bin/adb on POSIX
+    legacy_adb.parent.mkdir(parents=True, exist_ok=True)
+    legacy_adb.write_bytes(b"legacy adb exe")
+    (bin_dir / "AdbWinApi.dll").write_bytes(b"adb runtime")
+    (bin_dir / "AdbWinUsbApi.dll").write_bytes(b"adb runtime 2")
+    (bin_dir / exe_name("scrcpy")).write_bytes(b"legacy scrcpy")
+    (bin_dir / "SDL3.dll").write_bytes(b"sdl")
+    (bin_dir / "scrcpy-server").write_bytes(b"server blob")
+
+    binary_fetch._migrate_legacy_layout("scrcpy", binary_fetch.install_path("scrcpy"))
+    # scrcpy took its own runtime + blob, but not adb's DLLs
+    assert (bin_dir / "AdbWinApi.dll").read_bytes() == b"adb runtime"
+    assert (bin_dir / "AdbWinUsbApi.dll").read_bytes() == b"adb runtime 2"
+    scrcpy_dir = binary_fetch.install_path("scrcpy").parent
+    assert (scrcpy_dir / "SDL3.dll").read_bytes() == b"sdl"
+    assert (scrcpy_dir / "scrcpy-server").read_bytes() == b"server blob"
+
+    binary_fetch._migrate_legacy_layout("adb", binary_fetch.install_path("adb"))
+    adb_dir = binary_fetch.install_path("adb").parent
+    assert binary_fetch.install_path("adb").read_bytes() == b"legacy adb exe"
+    assert (adb_dir / "AdbWinApi.dll").read_bytes() == b"adb runtime"
+    assert (adb_dir / "AdbWinUsbApi.dll").read_bytes() == b"adb runtime 2"
+    assert not (bin_dir / "AdbWinApi.dll").exists()
+
+
+def test_migration_failure_raises_contract_and_restores(bin_dir):
+    """A mid-migration OSError surfaces as BinaryDownloadError with the
+    binary-specific download page, and the legacy install is restored."""
+    import pathlib
+
+    legacy = bin_dir / exe_name("scrcpy")
+    legacy.parent.mkdir(parents=True, exist_ok=True)
+    legacy.write_bytes(b"legacy scrcpy")
+
+    real_replace = pathlib.Path.replace
+    dest = binary_fetch.install_path("scrcpy")
+    staging = bin_dir / ".scrcpy.legacy"
+    failed_once = False
+
+    def failing_replace(self, target):
+        # Fail exactly the first staging→dest move (the migration step);
+        # let later calls — including the restore fallback to dest — through.
+        nonlocal failed_once
+        if self == staging and target == dest and not failed_once:
+            failed_once = True
+            raise PermissionError(13, "nope")
+        return real_replace(self, target)
+
+    with patch.object(pathlib.Path, "replace", failing_replace):
+        with pytest.raises(BinaryDownloadError) as excinfo:
+            binary_fetch._migrate_legacy_layout("scrcpy", dest)
+    message = str(excinfo.value)
+    assert f"Download: {binary_fetch.SCRCPY_MANUAL_URL}" in message
+    assert binary_fetch.ADB_MANUAL_URL not in message
+    # Partial migration is undone: the exe is back (on POSIX the original
+    # path became the install directory, so it lands at its new home), and
+    # no staging leftovers remain.
+    assert dest.is_file() and dest.read_bytes() == b"legacy scrcpy"
+    assert not (bin_dir / ".scrcpy.legacy").exists()
+
+
+def test_record_survives_readonly_versions_file(bin_dir, caplog):
+    """A successful install on a read-only versions.json completes and
+    warns instead of raising bare OSError past config's contract."""
+    import hashlib
+    import logging
+
+    payload = _fake_adb_zip_bytes()
+    pkg = Package(
+        version="37.0.3",
+        url="https://dl.google.com/android/repository/fake.zip",
+        checksum=hashlib.sha256(payload).hexdigest(),
+        digest_type="sha256",
+        kind="zip",
+    )
+    versions = bin_dir.joinpath("versions.json")
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    versions.write_text("{}")
+    versions.chmod(0o444)
+    try:
+        with (
+            patch.object(
+                binary_fetch,
+                "_download",
+                side_effect=lambda u, d, desc: d.write_bytes(payload),
+            ),
+            caplog.at_level(logging.WARNING, logger="pymordialdroid"),
+        ):
+            dest = binary_fetch.install_path("adb")
+            _download_and_install("adb", pkg, dest)
+        assert dest.is_file()
+        assert "Could not update" in caplog.text
+    finally:
+        versions.chmod(0o644)
+
+
+def test_directory_at_dest_is_not_served(bin_dir):
+    """A directory squatting at the install path is not a usable binary;
+    the cache checks must not return it."""
+    dest = binary_fetch.install_path("adb")
+    dest.mkdir(parents=True, exist_ok=True)
+    with (
+        patch.object(
+            binary_fetch,
+            "_latest_adb_package",
+            side_effect=ManifestError("Cannot fetch manifest: offline"),
+        ),
+        pytest.raises(BinaryDownloadError),
+    ):
+        ensure_binary("adb")
