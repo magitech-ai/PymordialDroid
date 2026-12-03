@@ -433,7 +433,10 @@ def _find_exe(root: Path, exe: str) -> Path | None:
 
 def _download_and_install(name: str, pkg: Package, dest: Path) -> None:
     exe = exe_name(name)
-    dest.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise BinaryDownloadError(name, pkg.url, dest, exc) from exc
     with tempfile.TemporaryDirectory(prefix="pymordialdroid-dl-") as tmp:
         tmpdir = Path(tmp)
         archive = tmpdir / f"{name}.{pkg.kind}"
@@ -492,6 +495,44 @@ def install_path(name: str) -> Path:
     return BIN_DIR / name / exe_name(name)
 
 
+_ADB_RUNTIME_DLLS = ("adbwinapi.dll", "adbwinusbapi.dll")
+
+
+def _migrate_legacy_layout(name: str, dest: Path) -> None:
+    """Move a pre-per-binary install into ``bin/<name>/``.
+
+    #27 installed straight into ``bin/`` (``bin/adb`` — a file on POSIX —
+    or ``bin/adb.exe`` plus DLLs on Windows). The per-binary layout needs
+    ``bin/<name>/`` to be a directory; without migration, upgrading crashed
+    ``mkdir`` with an uncaught ``FileExistsError`` (POSIX) or silently
+    re-downloaded and orphaned the cache (Windows). Migration keeps the
+    cached binary — and its Windows runtime DLLs / scrcpy-server blob —
+    working across the upgrade, offline included.
+    """
+    legacy_exe = BIN_DIR / exe_name(name)
+    if not legacy_exe.is_file():
+        return
+    try:
+        staging = BIN_DIR / f".{name}.legacy"
+        legacy_exe.replace(staging)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        staging.replace(dest)
+        for sibling in BIN_DIR.iterdir():
+            if not sibling.is_file():
+                continue
+            lower = sibling.name.lower()
+            if name == "adb" and lower in _ADB_RUNTIME_DLLS:
+                sibling.replace(dest.parent / sibling.name)
+            elif name == "scrcpy" and (
+                lower.endswith(".dll") or lower == "scrcpy-server"
+            ):
+                sibling.replace(dest.parent / sibling.name)
+    except OSError as exc:
+        raise BinaryDownloadError(
+            name, ADB_MANUAL_URL, dest, exc
+        ) from exc  # config falls back to a system binary instead of crashing
+
+
 def ensure_binary(name: str) -> Path:
     """Return a usable path for ``name`` (``"adb"`` or ``"scrcpy"``).
 
@@ -507,9 +548,14 @@ def ensure_binary(name: str) -> Path:
         raise ValueError(f"Unknown binary: {name!r}")
     key = platform_key()  # raises UnsupportedPlatformError early
     dest = install_path(name)
+    _migrate_legacy_layout(name, dest)
     if dest.exists() and _is_current(name):
         return dest
     if name == "adb":
+        versions = _recorded_versions()
+        failed_at = versions.get(f"{key}:adb:manifest_failed_at", 0)
+        if dest.exists() and time.time() - failed_at < ADB_LATEST_CHECK_INTERVAL_S:
+            return dest  # a recent manifest failure was already logged; keep cache
         try:
             pkg = _latest_adb_package()
         except ManifestError as exc:

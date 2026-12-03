@@ -144,3 +144,42 @@ def test_error_reraised_without_system_binary(tmp_path, monkeypatch):
         pytest.raises(UnsupportedPlatformError),
     ):
         _bundled_or_downloaded("adb", "adb", bundle)
+
+
+def test_bundled_or_downloaded_uses_per_binary_cache_layout(tmp_path, monkeypatch):
+    """The cached pre-check must look in bin/<name>/ (the per-binary layout
+    install_path returns), not the legacy shared bin/ root."""
+    import hashlib
+    import io
+    import zipfile
+
+    from pymordialdroid.binary_fetch import Package, _download_and_install
+
+    monkeypatch.setattr(binary_fetch, "BIN_DIR", tmp_path / "bin")
+    monkeypatch.setattr(sys, "platform", "linux")
+
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as zf:
+        zf.writestr("platform-tools/adb", b"cached exe")
+    payload = buffer.getvalue()
+    pkg = Package(
+        version="37.0.3",
+        url="https://dl.google.com/android/repository/fake.zip",
+        checksum=hashlib.sha256(payload).hexdigest(),
+        digest_type="sha256",
+        kind="zip",
+    )
+    with patch.object(
+        binary_fetch, "_download", side_effect=lambda u, d, desc: d.write_bytes(payload)
+    ):
+        _download_and_install("adb", pkg, binary_fetch.install_path("adb"))
+
+    assert binary_fetch.install_path("adb").exists()
+    with (
+        patch.object(binary_fetch, "is_binary_current", return_value=True),
+        patch.object(
+            binary_fetch, "ensure_binary", side_effect=AssertionError("no re-download")
+        ),
+    ):
+        resolved = _bundled_or_downloaded("adb", "adb")
+    assert resolved == binary_fetch.install_path("adb")

@@ -743,27 +743,6 @@ def test_offline_fallback_stamps_and_warns(bin_dir, caplog):
     assert "keeping cached binary" in caplog.text
 
 
-def test_stamp_survives_readonly_versions_file(bin_dir, caplog):
-    """A read-only data dir must not turn the offline bookkeeping write
-    into a startup failure."""
-    import logging
-
-    dest = binary_fetch.install_path("adb")
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    dest.touch()
-    bin_dir.joinpath("versions.json").mkdir()  # write_text will fail
-    with (
-        patch.object(
-            binary_fetch,
-            "_latest_adb_package",
-            side_effect=ManifestError("Cannot fetch manifest: offline"),
-        ),
-        caplog.at_level(logging.WARNING, logger="pymordialdroid"),
-    ):
-        assert ensure_binary("adb") == dest  # fail-open, no OSError
-    assert "Could not update" in caplog.text
-
-
 def test_manual_instructions_download_line(bin_dir):
     """The offline-no-cache message's actionable line points at the
     platform-tools page, even though the cause quotes the manifest URL."""
@@ -786,3 +765,131 @@ def test_manual_instructions_download_line(bin_dir):
     )
     assert binary_fetch.ADB_MANUAL_URL in download_line
     assert binary_fetch.ADB_MANIFEST_URL not in download_line
+
+
+def test_legacy_posix_layout_migrates_without_download(bin_dir, monkeypatch):
+    """#27 left bin/adb as a regular file; the upgrade must move it into
+    bin/adb/adb and keep serving it — no crash, no re-download."""
+    key = binary_fetch.platform_key()
+    legacy = bin_dir / exe_name("adb")
+    legacy.parent.mkdir(parents=True, exist_ok=True)
+    legacy.write_bytes(b"migrated exe")
+    recorded = {
+        f"{key}:adb": "37.0.3",
+        f"{key}:adb:checked_at": time.time(),
+    }
+    bin_dir.joinpath("versions.json").write_text(json.dumps(recorded))
+    with patch.object(
+        binary_fetch, "_latest_adb_package", side_effect=AssertionError("no download")
+    ):
+        dest = ensure_binary("adb")
+    assert dest == binary_fetch.install_path("adb")
+    assert legacy.is_dir()  # the file became the directory
+    assert not legacy.is_file()
+    assert dest.read_bytes() == b"migrated exe"
+    assert not (bin_dir / ".adb.legacy").exists()
+
+
+def test_legacy_windows_layout_moves_runtime_dlls(bin_dir):
+    legacy_exe = bin_dir / exe_name("adb")  # adb.exe on Windows
+    legacy_exe.parent.mkdir(parents=True, exist_ok=True)
+    legacy_exe.write_bytes(b"legacy adb.exe")
+    (bin_dir / "AdbWinApi.dll").write_bytes(b"adb runtime")
+    (bin_dir / "AdbWinUsbApi.dll").write_bytes(b"adb runtime 2")
+    dest = binary_fetch.install_path("adb")
+    binary_fetch._migrate_legacy_layout("adb", dest)
+    assert dest.read_bytes() == b"legacy adb.exe"
+    assert (dest.parent / "AdbWinApi.dll").read_bytes() == b"adb runtime"
+    assert (dest.parent / "AdbWinUsbApi.dll").read_bytes() == b"adb runtime 2"
+    assert not (bin_dir / "AdbWinApi.dll").exists()
+
+
+def test_legacy_scrcpy_layout_moves_dlls_and_server_blob(bin_dir):
+    legacy_exe = bin_dir / exe_name("scrcpy")
+    legacy_exe.parent.mkdir(parents=True, exist_ok=True)
+    legacy_exe.write_bytes(b"legacy scrcpy")
+    (bin_dir / "SDL3.dll").write_bytes(b"sdl")
+    (bin_dir / "scrcpy-server").write_bytes(b"server blob")
+    dest = binary_fetch.install_path("scrcpy")
+    binary_fetch._migrate_legacy_layout("scrcpy", dest)
+    assert dest.read_bytes() == b"legacy scrcpy"
+    assert (dest.parent / "SDL3.dll").read_bytes() == b"sdl"
+    assert (dest.parent / "scrcpy-server").read_bytes() == b"server blob"
+    assert not (bin_dir / "scrcpy-server").exists()
+
+
+def test_offline_failure_stamp_suppresses_retry(bin_dir):
+    """After a manifest failure, a second ensure_binary on the cached
+    (unrecorded) binary must not touch the network again."""
+    dest = binary_fetch.install_path("adb")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.touch()
+    with (
+        patch.object(
+            binary_fetch,
+            "_latest_adb_package",
+            side_effect=ManifestError("Cannot fetch manifest: offline"),
+        ) as fetch,
+        patch.object(binary_fetch, "_download_and_install") as dl,
+    ):
+        assert ensure_binary("adb") == dest
+        assert ensure_binary("adb") == dest
+        assert dl.assert_not_called() is None
+        fetch.assert_called_once()
+
+
+def test_mkdir_failure_raises_binary_download_error(bin_dir):
+    """Install-dir creation failures surface as BinaryDownloadError (the
+    contract config.py catches), not a raw OSError."""
+    import hashlib
+    import pathlib
+
+    payload = _fake_adb_zip_bytes()
+    pkg = Package(
+        version="37.0.3",
+        url="https://dl.google.com/android/repository/fake.zip",
+        checksum=hashlib.sha256(payload).hexdigest(),
+        digest_type="sha256",
+        kind="zip",
+    )
+    dest = binary_fetch.install_path("adb")
+    with (
+        patch.object(
+            pathlib.Path,
+            "mkdir",
+            side_effect=PermissionError(13, "permission denied"),
+        ),
+        patch.object(
+            binary_fetch,
+            "_download",
+            side_effect=lambda u, d, desc: d.write_bytes(payload),
+        ),
+        pytest.raises(BinaryDownloadError),
+    ):
+        _download_and_install("adb", pkg, dest)
+
+
+def test_stamp_survives_readonly_versions_file(bin_dir, caplog):
+    """A read-only versions.json must not turn the offline bookkeeping
+    write into a startup failure."""
+    import logging
+
+    dest = binary_fetch.install_path("adb")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.touch()
+    versions = bin_dir.joinpath("versions.json")
+    versions.write_text("{}")
+    versions.chmod(0o444)
+    try:
+        with (
+            patch.object(
+                binary_fetch,
+                "_latest_adb_package",
+                side_effect=ManifestError("Cannot fetch manifest: offline"),
+            ),
+            caplog.at_level(logging.WARNING, logger="pymordialdroid"),
+        ):
+            assert ensure_binary("adb") == dest  # fail-open, no OSError
+        assert "Could not update" in caplog.text
+    finally:
+        versions.chmod(0o644)
