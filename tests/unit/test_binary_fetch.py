@@ -1132,3 +1132,111 @@ def test_scrcpy_adopts_dlls_without_legacy_adb(bin_dir):
     for stray in ("AdbWinApi.dll", "AdbWinUsbApi.dll", "SDL3.dll", "scrcpy-server"):
         assert (scrcpy_dir / stray).is_file()
         assert not (bin_dir / stray).exists()
+
+
+def test_post_rollback_call_finishes_sibling_migration(bin_dir):
+    """After a POSIX-collision rollback the exe sits at its new home and
+    bin/<name> is a directory; the next call must still migrate the
+    siblings the rollback returned to bin/ root."""
+    exe_dir = binary_fetch.install_path("scrcpy")
+    exe_dir.parent.mkdir(parents=True, exist_ok=True)
+    exe_dir.write_bytes(b"scrcpy exe")
+    (bin_dir / "scrcpy-server").write_bytes(b"server blob")
+    key = binary_fetch.platform_key()
+    bin_dir.joinpath("versions.json").write_text(
+        json.dumps({f"{key}:scrcpy": binary_fetch.SCRCPY_VERSION})
+    )
+    assert ensure_binary("scrcpy") == exe_dir
+    assert (exe_dir.parent / "scrcpy-server").read_bytes() == b"server blob"
+    assert not (bin_dir / "scrcpy-server").exists()
+
+
+def test_sidecar_newer_version_wins_over_stale_versions_record(bin_dir):
+    """versions.json became unwritable after holding an older record: the
+    newer sidecar install must win, not trigger a redundant re-download
+    of the already-installed version every freshness window."""
+    import hashlib
+
+    payload = _fake_adb_zip_bytes()
+    pkg = Package(
+        version="37.0.3",
+        url="https://dl.google.com/android/repository/fake.zip",
+        checksum=hashlib.sha256(payload).hexdigest(),
+        digest_type="sha256",
+        kind="zip",
+    )
+    key = binary_fetch.platform_key()
+    dest = binary_fetch.install_path("adb")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_bytes(b"installed 37.0.3 exe")
+    stale_at = time.time() - binary_fetch.ADB_LATEST_CHECK_INTERVAL_S * 2
+    recent_at = time.time()
+    bin_dir.joinpath("versions.json").write_text(
+        json.dumps({f"{key}:adb": "37.0.2", f"{key}:adb:checked_at": stale_at})
+    )
+    binary_fetch._sidecar_path("adb").write_text(
+        json.dumps({"version": "37.0.3", "checked_at": recent_at})
+    )
+    with (
+        patch.object(binary_fetch, "_latest_adb_package", lambda: pkg),
+        patch.object(
+            binary_fetch, "_download", side_effect=AssertionError("no download")
+        ),
+    ):
+        assert binary_fetch.is_binary_current("adb") is True
+        assert ensure_binary("adb") == dest
+    assert dest.read_bytes() == b"installed 37.0.3 exe"
+
+
+def test_successful_versions_write_clears_stale_sidecar(bin_dir):
+    """Once versions.json is writable again, a successful install must not
+    leave a stale sidecar that could later shadow a newer record."""
+    import hashlib
+
+    payload = _fake_adb_zip_bytes()
+    pkg = Package(
+        version="37.0.3",
+        url="https://dl.google.com/android/repository/fake.zip",
+        checksum=hashlib.sha256(payload).hexdigest(),
+        digest_type="sha256",
+        kind="zip",
+    )
+    dest = binary_fetch.install_path("adb")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    binary_fetch._sidecar_path("adb").write_text('{"version": "37.0.1"}')
+    with patch.object(
+        binary_fetch, "_download", side_effect=lambda u, d, desc: d.write_bytes(payload)
+    ):
+        _download_and_install("adb", pkg, dest)
+    assert not binary_fetch._sidecar_path("adb").exists()
+
+
+def test_recovery_skipped_when_legacy_exe_occupies_path(bin_dir, caplog):
+    """With both a stranded staging file and a legacy exe, recovery must
+    not attempt mkdir on the occupied path (no spurious warning); the
+    normal migration supersedes the stranded copy."""
+    import logging
+
+    staging = bin_dir / ".adb.legacy"
+    staging.parent.mkdir(parents=True, exist_ok=True)
+    staging.write_bytes(b"stranded exe")
+    legacy = bin_dir / exe_name("adb")
+    legacy.write_bytes(b"legacy exe")
+    with caplog.at_level(logging.WARNING, logger="pymordialdroid"):
+        binary_fetch._migrate_legacy_layout("adb", binary_fetch.install_path("adb"))
+    assert "Could not recover" not in caplog.text
+    assert binary_fetch.install_path("adb").read_bytes() == b"legacy exe"
+    assert not staging.exists()
+
+
+def test_redundant_staging_removed_when_dest_present(bin_dir):
+    """A stranded staging file alongside an already-installed exe is
+    redundant and is removed."""
+    dest = binary_fetch.install_path("adb")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_bytes(b"installed exe")
+    staging = bin_dir / ".adb.legacy"
+    staging.write_bytes(b"stranded exe")
+    binary_fetch._migrate_legacy_layout("adb", dest)
+    assert not staging.exists()
+    assert dest.read_bytes() == b"installed exe"

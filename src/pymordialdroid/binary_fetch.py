@@ -310,45 +310,64 @@ def _read_sidecar(name: str) -> dict:
 
 
 def _recorded_version(key: str, name: str) -> str | None:
-    """The installed version: versions.json first, then the sidecar marker.
+    """The installed version: the fresher of versions.json and the sidecar.
 
-    The sidecar keeps a read-only ``versions.json`` from causing a
-    re-download on every launch: the install is still discoverable even
-    when the shared bookkeeping file cannot be written.
+    The sidecar is written only when a versions.json write failed, so when
+    both records exist the newer one wins — otherwise an older readable
+    versions.json record (from before the file became unwritable) would
+    mask a newer sidecar install and force a redundant re-download each
+    freshness window.
     """
-    recorded = _recorded_versions().get(f"{key}:{name}")
-    if recorded:
-        return recorded
-    return _read_sidecar(name).get("version")
+    versions = _recorded_versions()
+    versions_version = versions.get(f"{key}:{name}")
+    sidecar = _read_sidecar(name)
+    sidecar_version = sidecar.get("version")
+    if not versions_version:
+        return sidecar_version
+    if not sidecar_version:
+        return versions_version
+    versions_at = versions.get(f"{key}:{name}:checked_at", 0)
+    sidecar_at = sidecar.get("checked_at", 0)
+    if isinstance(sidecar_at, (int, float)) and sidecar_at > versions_at:
+        return sidecar_version
+    return versions_version
 
 
 def _record(name: str, version: str) -> None:
-    """Record the installed version (and, for adb, the check time).
+    """Record the installed version (and its check time).
 
     Best-effort: the binary on disk is usable even if the bookkeeping
     write fails; an unrecorded install is simply re-checked (and possibly
     re-downloaded) on the next run. When versions.json is unwritable the
     version is recorded to a per-binary ``.installed`` sidecar instead, so
     a read-only shared file does not cause a re-download on every launch.
+    A successful shared write drops any stale sidecar left by an earlier
+    read-only spell. ``checked_at`` is recorded for every binary so the
+    sidecar-vs-versions freshness comparison works for scrcpy too.
     """
-    recorded = _recorded_versions()
     checked_at = time.time()
+    recorded = _recorded_versions()
     recorded[f"{platform_key()}:{name}"] = version
-    if name == "adb":
-        recorded[f"{platform_key()}:adb:checked_at"] = checked_at
+    recorded[f"{platform_key()}:{name}:checked_at"] = checked_at
     try:
         VERSIONS_FILE.write_text(json.dumps(recorded, indent=2))
     except OSError as exc:
         log.warning("Could not update %s: %s", VERSIONS_FILE, exc)
         try:
-            _sidecar_path(name).parent.mkdir(parents=True, exist_ok=True)
-            _sidecar_path(name).write_text(
+            sidecar = _sidecar_path(name)
+            sidecar.parent.mkdir(parents=True, exist_ok=True)
+            sidecar.write_text(
                 json.dumps({"version": version, "checked_at": checked_at}, indent=2)
             )
         except OSError as sidecar_exc:
-            log.warning(
-                "Could not write %s either: %s", _sidecar_path(name), sidecar_exc
-            )
+            log.warning("Could not write %s either: %s", sidecar, sidecar_exc)
+        return
+    sidecar = _sidecar_path(name)
+    if sidecar.is_file():
+        try:
+            sidecar.unlink()
+        except OSError as exc:
+            log.warning("Could not remove stale %s: %s", sidecar, exc)
 
 
 def _latest_adb_package() -> Package:
@@ -559,6 +578,46 @@ def _manual_url(name: str) -> str:
     return ADB_MANUAL_URL if name == "adb" else SCRCPY_MANUAL_URL
 
 
+def _undo_moves(moved: list[tuple[Path, Path]]) -> None:
+    """Roll back completed migration moves, newest first (best-effort)."""
+    for src, target in reversed(moved):
+        try:
+            target.replace(src)
+        except OSError as undo_exc:
+            log.warning(
+                "Could not undo migration move %s -> %s: %s", target, src, undo_exc
+            )
+
+
+def _migrate_siblings(
+    name: str, target_dir: Path, moved: list[tuple[Path, Path]]
+) -> None:
+    """Move ``name``'s legacy siblings from bin/ root into ``target_dir``.
+
+    Iterates sorted, so the migration order — and any test failure
+    injection that depends on it — is deterministic.
+    """
+    for sibling in sorted(BIN_DIR.iterdir()):
+        if not sibling.is_file():
+            continue
+        lower = sibling.name.lower()
+        if name == "adb" and lower in _ADB_RUNTIME_DLLS:
+            target = target_dir / sibling.name
+            sibling.replace(target)
+            moved.append((sibling, target))
+        elif name == "scrcpy" and (lower.endswith(".dll") or lower == "scrcpy-server"):
+            # ADB runtime DLLs belong to the legacy adb.exe; if it has not
+            # been migrated yet (e.g. adb_path override skips adb), leave
+            # them so that install keeps loading.
+            if lower in _ADB_RUNTIME_DLLS and (
+                (BIN_DIR / "adb.exe").is_file() or (BIN_DIR / exe_name("adb")).is_file()
+            ):
+                continue
+            target = target_dir / sibling.name
+            sibling.replace(target)
+            moved.append((sibling, target))
+
+
 def _migrate_legacy_layout(name: str, dest: Path) -> None:
     """Move a pre-per-binary install into ``bin/<name>/``.
 
@@ -573,66 +632,58 @@ def _migrate_legacy_layout(name: str, dest: Path) -> None:
     A failed migration is rolled back best-effort: every completed move is
     undone (siblings back to ``bin/``, exe back to the legacy path, or to
     its new home when the POSIX collision turned that path into the install
-    directory), and a stranded ``bin/.<name>.legacy`` staging file from a
-    previous failed run is recovered on the next call. Residual known
-    limit: on a POSIX collision the exe may land at its new home while
-    rolled-back siblings sit at ``bin/`` until a later migration completes.
+    directory). Because that collision path leaves ``bin/<name>`` as a
+    directory, a later call finishes the job by migrating any siblings the
+    rollback returned to ``bin/`` — the retry is unconditional, not
+    dependent on a legacy exe still existing. A stranded
+    ``bin/.<name>.legacy`` staging file from a previous failed run is
+    recovered or discarded on the next call.
     """
     staging = BIN_DIR / f".{name}.legacy"
-    if staging.is_file() and not dest.is_file():
-        # Recover a staging file stranded by an earlier failed migration:
-        # finish moving the exe to its new home.
-        try:
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            staging.replace(dest)
-        except OSError as exc:
-            log.warning("Could not recover stranded %s: %s", staging, exc)
+    if staging.is_file():
+        if dest.is_file():
+            # The exe already sits at its new home; the stranded staging
+            # copy from an earlier failed run is redundant.
+            try:
+                staging.unlink()
+            except OSError as exc:
+                log.warning("Could not remove stranded %s: %s", staging, exc)
+        elif not dest.parent.exists() or dest.parent.is_dir():
+            # Recover: finish moving the stranded exe to its new home. When
+            # a legacy exe still occupies bin/<name>, skip this — the normal
+            # migration below supersedes the stranded copy.
+            try:
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                if not dest.is_file():
+                    staging.replace(dest)
+            except OSError as exc:
+                log.warning("Could not recover stranded %s: %s", staging, exc)
 
     legacy_exe = BIN_DIR / exe_name(name)
     if not legacy_exe.is_file():
+        if dest.is_file():
+            # The exe is already installed (e.g. restored to its new home
+            # after a POSIX-collision rollback). Finish migrating any of
+            # its siblings the rollback returned to bin/ root. Best-effort:
+            # rolled back and warned, never raised — the installed binary
+            # itself is fine.
+            moved: list[tuple[Path, Path]] = []
+            try:
+                _migrate_siblings(name, dest.parent, moved)
+            except OSError as exc:
+                _undo_moves(moved)
+                log.warning("Could not finish migrating siblings for %s: %s", name, exc)
         return
 
-    moved: list[tuple[Path, Path]] = []
-
-    def _undo() -> None:
-        """Roll back every completed move, newest first."""
-        for src, target in reversed(moved):
-            try:
-                target.replace(src)
-            except OSError as undo_exc:
-                log.warning(
-                    "Could not undo migration move %s -> %s: %s", target, src, undo_exc
-                )
-
+    moved = []
     try:
         legacy_exe.replace(staging)
         dest.parent.mkdir(parents=True, exist_ok=True)
         staging.replace(dest)
         moved.append((staging, dest))  # undo: exe back to staging for restore
-        for sibling in BIN_DIR.iterdir():
-            if not sibling.is_file():
-                continue
-            lower = sibling.name.lower()
-            if name == "adb" and lower in _ADB_RUNTIME_DLLS:
-                target = dest.parent / sibling.name
-                sibling.replace(target)
-                moved.append((sibling, target))
-            elif name == "scrcpy" and (
-                lower.endswith(".dll") or lower == "scrcpy-server"
-            ):
-                # ADB runtime DLLs belong to the legacy adb.exe; if it has
-                # not been migrated yet (e.g. adb_path override skips adb),
-                # leave them so that install keeps loading.
-                if lower in _ADB_RUNTIME_DLLS and (
-                    (BIN_DIR / "adb.exe").is_file()
-                    or (BIN_DIR / exe_name("adb")).is_file()
-                ):
-                    continue
-                target = dest.parent / sibling.name
-                sibling.replace(target)
-                moved.append((sibling, target))
+        _migrate_siblings(name, dest.parent, moved)
     except OSError as exc:
-        _undo()
+        _undo_moves(moved)
         # Restore the legacy exe: back to its old path, or — when the POSIX
         # collision turned that path into the install directory — to its
         # new home.
