@@ -1240,3 +1240,40 @@ def test_redundant_staging_removed_when_dest_present(bin_dir):
     binary_fetch._migrate_legacy_layout("adb", dest)
     assert not staging.exists()
     assert dest.read_bytes() == b"installed exe"
+
+
+def test_sibling_migration_order_is_sorted(bin_dir):
+    """The sibling sweep iterates sorted, independent of readdir order:
+    with the directory enumerated in reverse, SDL3 must still be attempted
+    before zzz."""
+    import pathlib
+
+    legacy = bin_dir / exe_name("scrcpy")
+    legacy.parent.mkdir(parents=True, exist_ok=True)
+    legacy.write_bytes(b"legacy scrcpy")
+    (bin_dir / "SDL3.dll").write_bytes(b"sdl")
+    (bin_dir / "zzz.dll").write_bytes(b"zzz")
+
+    real_iterdir = pathlib.Path.iterdir
+    move_order = []
+
+    def reversed_iterdir(self):
+        entries = real_iterdir(self)
+        return reversed(sorted(entries)) if self == bin_dir else entries
+
+    real_replace = pathlib.Path.replace
+
+    def recording_replace(self, target):
+        if self.name.lower().endswith(".dll"):
+            move_order.append(self.name)
+        return real_replace(self, target)
+
+    with (
+        patch.object(pathlib.Path, "iterdir", reversed_iterdir),
+        patch.object(pathlib.Path, "replace", recording_replace),
+    ):
+        binary_fetch._migrate_legacy_layout(
+            "scrcpy", binary_fetch.install_path("scrcpy")
+        )
+    dll_moves = [name for name in move_order]
+    assert dll_moves.index("SDL3.dll") < dll_moves.index("zzz.dll")
