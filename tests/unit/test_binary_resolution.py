@@ -156,6 +156,9 @@ def test_bundled_or_downloaded_uses_per_binary_cache_layout(tmp_path, monkeypatc
     from pymordialdroid.binary_fetch import Package, _download_and_install
 
     monkeypatch.setattr(binary_fetch, "BIN_DIR", tmp_path / "bin")
+    monkeypatch.setattr(
+        binary_fetch, "VERSIONS_FILE", tmp_path / "bin" / "versions.json"
+    )
     monkeypatch.setattr(sys, "platform", "linux")
 
     buffer = io.BytesIO()
