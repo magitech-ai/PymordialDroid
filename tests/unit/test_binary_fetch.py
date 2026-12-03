@@ -1020,14 +1020,19 @@ def test_failed_sibling_move_undoes_partial_migration(bin_dir):
     legacy = bin_dir / exe_name("scrcpy")
     legacy.parent.mkdir(parents=True, exist_ok=True)
     legacy.write_bytes(b"legacy scrcpy")
+    # Two siblings, alphabetically ordered so the failing one ("zzz.dll")
+    # is attempted only after "SDL3.dll" has already been committed — the
+    # rollback must undo that committed move.
     (bin_dir / "SDL3.dll").write_bytes(b"sdl")
+    (bin_dir / "zzz.dll").write_bytes(b"zzz")
 
     real_replace = pathlib.Path.replace
     sdl_target = binary_fetch.install_path("scrcpy").parent / "SDL3.dll"
+    zzz_target = binary_fetch.install_path("scrcpy").parent / "zzz.dll"
 
     def failing_replace(self, target):
-        if target == sdl_target:
-            raise PermissionError(13, "nope")  # exe already committed by now
+        if target == zzz_target:
+            raise PermissionError(13, "nope")  # SDL3 already committed by now
         return real_replace(self, target)
 
     with patch.object(pathlib.Path, "replace", failing_replace):
@@ -1035,11 +1040,13 @@ def test_failed_sibling_move_undoes_partial_migration(bin_dir):
             binary_fetch._migrate_legacy_layout(
                 "scrcpy", binary_fetch.install_path("scrcpy")
             )
-    # Everything rolled back: no staging leftover, DLL back at root, and
-    # the exe is somewhere intact (old path, or its new home on POSIX
+    # Everything rolled back: no staging leftover, both DLLs back at root,
+    # and the exe is somewhere intact (old path, or its new home on POSIX
     # where the old path became the install directory).
     assert (bin_dir / "SDL3.dll").is_file()
+    assert (bin_dir / "zzz.dll").is_file()
     assert not sdl_target.exists()
+    assert not zzz_target.exists()
     assert not (bin_dir / ".scrcpy.legacy").exists()
     exe = binary_fetch.install_path("scrcpy")
     assert legacy.is_file() or exe.is_file()
