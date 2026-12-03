@@ -1009,3 +1009,274 @@ def test_directory_at_dest_is_not_served(bin_dir):
         pytest.raises(BinaryDownloadError),
     ):
         ensure_binary("adb")
+
+
+def test_failed_sibling_move_undoes_partial_migration(bin_dir):
+    """A sibling-move failure after the exe landed must roll back every
+    completed move — siblings to bin/ root, exe out of its new home — so
+    no half-migrated install (e.g. adb.exe without its DLLs) survives."""
+    import pathlib
+
+    legacy = bin_dir / exe_name("scrcpy")
+    legacy.parent.mkdir(parents=True, exist_ok=True)
+    legacy.write_bytes(b"legacy scrcpy")
+    # Two siblings, alphabetically ordered so the failing one ("zzz.dll")
+    # is attempted only after "SDL3.dll" has already been committed — the
+    # rollback must undo that committed move.
+    (bin_dir / "SDL3.dll").write_bytes(b"sdl")
+    (bin_dir / "zzz.dll").write_bytes(b"zzz")
+
+    real_replace = pathlib.Path.replace
+    sdl_target = binary_fetch.install_path("scrcpy").parent / "SDL3.dll"
+    zzz_target = binary_fetch.install_path("scrcpy").parent / "zzz.dll"
+
+    def failing_replace(self, target):
+        if target == zzz_target:
+            raise PermissionError(13, "nope")  # SDL3 already committed by now
+        return real_replace(self, target)
+
+    with patch.object(pathlib.Path, "replace", failing_replace):
+        with pytest.raises(BinaryDownloadError):
+            binary_fetch._migrate_legacy_layout(
+                "scrcpy", binary_fetch.install_path("scrcpy")
+            )
+    # Everything rolled back: no staging leftover, both DLLs back at root,
+    # and the exe is somewhere intact (old path, or its new home on POSIX
+    # where the old path became the install directory).
+    assert (bin_dir / "SDL3.dll").is_file()
+    assert (bin_dir / "zzz.dll").is_file()
+    assert not sdl_target.exists()
+    assert not zzz_target.exists()
+    assert not (bin_dir / ".scrcpy.legacy").exists()
+    exe = binary_fetch.install_path("scrcpy")
+    assert legacy.is_file() or exe.is_file()
+    if exe.is_file():
+        assert exe.read_bytes() == b"legacy scrcpy"
+
+
+def test_stranded_staging_file_is_recovered(bin_dir):
+    """A bin/.<name>.legacy staging file left by an earlier failed run is
+    adopted on the next call instead of being ignored forever."""
+    key = binary_fetch.platform_key()
+    staging = bin_dir / ".adb.legacy"
+    staging.parent.mkdir(parents=True, exist_ok=True)
+    staging.write_bytes(b"stranded exe")
+    bin_dir.joinpath("versions.json").write_text(
+        json.dumps({f"{key}:adb": "37.0.3", f"{key}:adb:checked_at": time.time()})
+    )
+    with patch.object(
+        binary_fetch, "_latest_adb_package", side_effect=AssertionError("no fetch")
+    ):
+        dest = ensure_binary("adb")
+    assert dest == binary_fetch.install_path("adb")
+    assert dest.read_bytes() == b"stranded exe"
+    assert not staging.exists()
+
+
+def test_sidecar_record_prevents_reinstall_on_readonly_versions(bin_dir):
+    """With an unwritable versions.json, the .installed sidecar keeps the
+    recorded version, so the next run serves the cache instead of
+    re-downloading."""
+    import hashlib
+
+    payload = _fake_adb_zip_bytes()
+    pkg = Package(
+        version="37.0.3",
+        url="https://dl.google.com/android/repository/fake.zip",
+        checksum=hashlib.sha256(payload).hexdigest(),
+        digest_type="sha256",
+        kind="zip",
+    )
+    versions = bin_dir.joinpath("versions.json")
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    versions.write_text("{}")
+    versions.chmod(0o444)
+    try:
+        with (
+            patch.object(binary_fetch, "_latest_adb_package", lambda: pkg),
+            patch.object(
+                binary_fetch,
+                "_download",
+                side_effect=lambda u, d, desc: d.write_bytes(payload),
+            ) as dl,
+        ):
+            dest = ensure_binary("adb")
+            assert dest.is_file()
+            assert dl.call_count == 1
+            # Next run: sidecar version matches, no download, no fetch.
+            with patch.object(
+                binary_fetch, "_download", side_effect=AssertionError("no download")
+            ) as dl2:
+                assert ensure_binary("adb") == dest
+                dl2.assert_not_called()
+    finally:
+        versions.chmod(0o644)
+    sidecar = binary_fetch._sidecar_path("adb")
+    assert sidecar.is_file()
+    assert json.loads(sidecar.read_text())["version"] == "37.0.3"
+
+
+def test_scrcpy_adopts_dlls_without_legacy_adb(bin_dir):
+    """The guard's positive branch: with no legacy adb exe around, scrcpy's
+    migration takes the AdbWin DLLs too, leaving bin/ root clean."""
+    legacy = bin_dir / exe_name("scrcpy")
+    legacy.parent.mkdir(parents=True, exist_ok=True)
+    legacy.write_bytes(b"legacy scrcpy")
+    (bin_dir / "AdbWinApi.dll").write_bytes(b"adb runtime")
+    (bin_dir / "AdbWinUsbApi.dll").write_bytes(b"adb runtime 2")
+    (bin_dir / "SDL3.dll").write_bytes(b"sdl")
+    (bin_dir / "scrcpy-server").write_bytes(b"server blob")
+
+    binary_fetch._migrate_legacy_layout("scrcpy", binary_fetch.install_path("scrcpy"))
+    scrcpy_dir = binary_fetch.install_path("scrcpy").parent
+    for stray in ("AdbWinApi.dll", "AdbWinUsbApi.dll", "SDL3.dll", "scrcpy-server"):
+        assert (scrcpy_dir / stray).is_file()
+        assert not (bin_dir / stray).exists()
+
+
+def test_post_rollback_call_finishes_sibling_migration(bin_dir):
+    """After a POSIX-collision rollback the exe sits at its new home and
+    bin/<name> is a directory; the next call must still migrate the
+    siblings the rollback returned to bin/ root."""
+    exe_dir = binary_fetch.install_path("scrcpy")
+    exe_dir.parent.mkdir(parents=True, exist_ok=True)
+    exe_dir.write_bytes(b"scrcpy exe")
+    (bin_dir / "scrcpy-server").write_bytes(b"server blob")
+    key = binary_fetch.platform_key()
+    bin_dir.joinpath("versions.json").write_text(
+        json.dumps({f"{key}:scrcpy": binary_fetch.SCRCPY_VERSION})
+    )
+    assert ensure_binary("scrcpy") == exe_dir
+    assert (exe_dir.parent / "scrcpy-server").read_bytes() == b"server blob"
+    assert not (bin_dir / "scrcpy-server").exists()
+
+
+def test_sidecar_newer_version_wins_over_stale_versions_record(bin_dir):
+    """versions.json became unwritable after holding an older record: the
+    newer sidecar install must win, not trigger a redundant re-download
+    of the already-installed version every freshness window."""
+    import hashlib
+
+    payload = _fake_adb_zip_bytes()
+    pkg = Package(
+        version="37.0.3",
+        url="https://dl.google.com/android/repository/fake.zip",
+        checksum=hashlib.sha256(payload).hexdigest(),
+        digest_type="sha256",
+        kind="zip",
+    )
+    key = binary_fetch.platform_key()
+    dest = binary_fetch.install_path("adb")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_bytes(b"installed 37.0.3 exe")
+    # Both timestamps are outside the freshness window (so the manifest is
+    # consulted and the version comparison decides), but the sidecar is
+    # the newer record.
+    stale_at = time.time() - binary_fetch.ADB_LATEST_CHECK_INTERVAL_S * 3
+    less_stale_at = time.time() - binary_fetch.ADB_LATEST_CHECK_INTERVAL_S * 1.5
+    bin_dir.joinpath("versions.json").write_text(
+        json.dumps({f"{key}:adb": "37.0.2", f"{key}:adb:checked_at": stale_at})
+    )
+    binary_fetch._sidecar_path("adb").write_text(
+        json.dumps({"version": "37.0.3", "checked_at": less_stale_at})
+    )
+    with (
+        patch.object(binary_fetch, "_latest_adb_package", lambda: pkg),
+        patch.object(
+            binary_fetch, "_download", side_effect=AssertionError("no download")
+        ),
+    ):
+        assert binary_fetch.is_binary_current("adb") is True
+        assert ensure_binary("adb") == dest
+    assert dest.read_bytes() == b"installed 37.0.3 exe"
+
+
+def test_successful_versions_write_clears_stale_sidecar(bin_dir):
+    """Once versions.json is writable again, a successful install must not
+    leave a stale sidecar that could later shadow a newer record."""
+    import hashlib
+
+    payload = _fake_adb_zip_bytes()
+    pkg = Package(
+        version="37.0.3",
+        url="https://dl.google.com/android/repository/fake.zip",
+        checksum=hashlib.sha256(payload).hexdigest(),
+        digest_type="sha256",
+        kind="zip",
+    )
+    dest = binary_fetch.install_path("adb")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    binary_fetch._sidecar_path("adb").write_text('{"version": "37.0.1"}')
+    with patch.object(
+        binary_fetch, "_download", side_effect=lambda u, d, desc: d.write_bytes(payload)
+    ):
+        _download_and_install("adb", pkg, dest)
+    assert not binary_fetch._sidecar_path("adb").exists()
+
+
+def test_recovery_skipped_when_legacy_exe_occupies_path(bin_dir, caplog):
+    """With both a stranded staging file and a legacy exe, recovery must
+    not attempt mkdir on the occupied path (no spurious warning); the
+    normal migration supersedes the stranded copy."""
+    import logging
+
+    staging = bin_dir / ".adb.legacy"
+    staging.parent.mkdir(parents=True, exist_ok=True)
+    staging.write_bytes(b"stranded exe")
+    legacy = bin_dir / exe_name("adb")
+    legacy.write_bytes(b"legacy exe")
+    with caplog.at_level(logging.WARNING, logger="pymordialdroid"):
+        binary_fetch._migrate_legacy_layout("adb", binary_fetch.install_path("adb"))
+    assert "Could not recover" not in caplog.text
+    assert binary_fetch.install_path("adb").read_bytes() == b"legacy exe"
+    assert not staging.exists()
+
+
+def test_redundant_staging_removed_when_dest_present(bin_dir):
+    """A stranded staging file alongside an already-installed exe is
+    redundant and is removed."""
+    dest = binary_fetch.install_path("adb")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_bytes(b"installed exe")
+    staging = bin_dir / ".adb.legacy"
+    staging.write_bytes(b"stranded exe")
+    binary_fetch._migrate_legacy_layout("adb", dest)
+    assert not staging.exists()
+    assert dest.read_bytes() == b"installed exe"
+
+
+def test_sibling_migration_order_is_sorted(bin_dir):
+    """The sibling sweep iterates sorted, independent of readdir order:
+    with the directory enumerated in reverse, SDL3 must still be attempted
+    before zzz."""
+    import pathlib
+
+    legacy = bin_dir / exe_name("scrcpy")
+    legacy.parent.mkdir(parents=True, exist_ok=True)
+    legacy.write_bytes(b"legacy scrcpy")
+    (bin_dir / "SDL3.dll").write_bytes(b"sdl")
+    (bin_dir / "zzz.dll").write_bytes(b"zzz")
+
+    real_iterdir = pathlib.Path.iterdir
+    move_order = []
+
+    def reversed_iterdir(self):
+        entries = real_iterdir(self)
+        return reversed(sorted(entries)) if self == bin_dir else entries
+
+    real_replace = pathlib.Path.replace
+
+    def recording_replace(self, target):
+        if self.name.lower().endswith(".dll"):
+            move_order.append(self.name)
+        return real_replace(self, target)
+
+    with (
+        patch.object(pathlib.Path, "iterdir", reversed_iterdir),
+        patch.object(pathlib.Path, "replace", recording_replace),
+    ):
+        binary_fetch._migrate_legacy_layout(
+            "scrcpy", binary_fetch.install_path("scrcpy")
+        )
+    dll_moves = [name for name in move_order]
+    assert dll_moves.index("SDL3.dll") < dll_moves.index("zzz.dll")
